@@ -1,0 +1,1633 @@
+Add PC controls and a widescreen HUD for Modern Combat 2 HD
+
+New options, described in OPTIONS_HELP.txt:
+- --screen-size=, --patch=
+- --key-to-touch=, --wasd-to-touch=, --mouse-look= (for any app)
+- --pc-mode, --pc-sensitivity=, --pc-edge-speed=, --pc-helper=, --pc-debug
+  (for this game only)
+
+Without these options, apps behave as before.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. See LICENSE-MPL-2.0.
+
+diff --git a/OPTIONS_HELP.txt b/OPTIONS_HELP.txt
+index 9297a5f..9e18e77 100644
+--- a/OPTIONS_HELP.txt
++++ b/OPTIONS_HELP.txt
+@@ -33,6 +33,16 @@ View options:
+         This is a natural number that is at least 1.
+ 
+ Device options:
++    --screen-size=...
++        Pretend that the iPad screen has this size, e.g. 1366x768. Apps that
++        assume 1024x768 will not lay themselves out correctly. With "auto", the
++        height is 768 and the width follows the shape of the display.
++
++    --patch=...
++        Replace a 32-bit word of the app in memory: address, expected old word
++        and new word, all in hexadecimal. Skipped if the old word is different.
++        Can be repeated. The app's files are not changed.
++
+     --device-family=...
+         Specifies which device family should be emulated: iPhone or iPad.
+         This only work if running app does support selected family
+@@ -166,6 +176,46 @@ Game controller options:
+         right analog stick (tap/hold by pressing the stick or right shoulder
+         button).
+ 
++    --key-to-touch=...
++    --wasd-to-touch=...
++    --mouse-look=...
++        Keyboard and mouse controls. Press Tab to switch between these and
++        normal mouse input. Co-ordinates work like --button-to-touch=, except
++        that the bottom-right corner is 1024,768 for a landscape iPad app.
++
++        --key-to-touch=R,900,100 touches a point while a key is held. Key names
++        are SDL2's, or MouseLeft, MouseRight and MouseMiddle. Can be repeated.
++
++        --wasd-to-touch=x,y,w,h maps WASD to an on-screen stick in that region.
++
++        --mouse-look=x,y,sensitivity,edge maps mouse movement to dragging a
++        finger that starts at x,y. If edge is 0, the mouse is captured.
++        Otherwise it is not, and dragging continues at that many pixels per
++        second while the cursor is at the edge of the window.
++
++    --pc-mode
++        For Modern Combat 2: Black Pegasus HD 1.2.6 only. Keyboard, mouse and
++        controller act on the game directly, the touch controls are hidden and
++        the HUD is laid out for the size set with --screen-size=. The mouse is
++        captured during gameplay and free in menus.
++
++    --pc-sensitivity=...
++        Mouse sensitivity in PC mode. The default is 1.
++
++    --pc-edge-speed=...
++        In PC mode, don't capture the mouse. Turn at this speed while the cursor
++        is at the edge of the window. For systems where capturing doesn't work,
++        like WSLg.
++
++    --pc-helper=...
++        For PC mode under WSLg: Windows path of pc-helper.ps1. The script is run
++        on Windows and provides mouse capture and controller input. If it isn't
++        available, --pc-edge-speed= is used.
++
++    --pc-debug
++        Log the state of PC mode, key presses, and the HUD's controls and
++        events. F12 logs the HUD again.
++
+     --stabilize-virtual-cursor=...
+         Apply motion smoothing and a sticky radius to the virtual cursor
+         (controlled by the right analog stick).
+diff --git a/src/environment.rs b/src/environment.rs
+index 131c45d..73d75ee 100644
+--- a/src/environment.rs
++++ b/src/environment.rs
+@@ -516,6 +516,20 @@ impl Environment {
+         let mut dyld = dyld::Dyld::new();
+         dyld.do_initial_linking(&bins, &mut mem, &mut objc);
+ 
++        if options.pc_mode {
++            options.pc_mode = crate::mc2::patch(&mut mem, bundle.bundle_identifier());
++        }
++        for &(addr, old, new) in &options.memory_patches {
++            let ptr: mem::MutPtr<u32> = mem::Ptr::from_bits(addr);
++            let found = mem.read(ptr);
++            if found == old {
++                mem.write(ptr, new);
++                log!("Patched {:#x}: {:#010x} -> {:#010x}", addr, old, new);
++            } else {
++                log!("Warning: patch at {:#x} skipped, expected {:#010x} but found {:#010x}", addr, old, found);
++            }
++        }
++
+         let cpu = cpu::Cpu::new(match options.direct_memory_access {
+             true => Some(&mut mem),
+             false => None,
+diff --git a/src/frameworks/opengles.rs b/src/frameworks/opengles.rs
+index b00645c..3328a73 100644
+--- a/src/frameworks/opengles.rs
++++ b/src/frameworks/opengles.rs
+@@ -29,6 +29,7 @@ pub struct State {
+     /// Current EAGLContext for each thread
+     current_ctxs: std::collections::HashMap<crate::ThreadId, Option<crate::objc::id>>,
+     strings_cache: std::collections::HashMap<GLenum, ConstPtr<u8>>,
++    mc2: crate::mc2::State,
+ }
+ impl State {
+     fn current_ctx_for_thread(&mut self, thread: crate::ThreadId) -> &mut Option<crate::objc::id> {
+diff --git a/src/frameworks/opengles/eagl.rs b/src/frameworks/opengles/eagl.rs
+index 32a0b5c..f59f58b 100644
+--- a/src/frameworks/opengles/eagl.rs
++++ b/src/frameworks/opengles/eagl.rs
+@@ -277,6 +277,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+             .count_frame(format_args!("EAGLContext {this:?}"));
+     }
+ 
++    if env.options.pc_mode {
++        let mut state = std::mem::take(&mut env.framework_state.opengles.mc2);
++        crate::mc2::update(env, &mut state);
++        env.framework_state.opengles.mc2 = state;
++    }
++
+     let fullscreen_layer = find_fullscreen_eagl_layer(env);
+ 
+     // Unclear from documentation if this method requires the context to be
+diff --git a/src/frameworks/uikit/ui_view.rs b/src/frameworks/uikit/ui_view.rs
+index b4dc3af..4128192 100644
+--- a/src/frameworks/uikit/ui_view.rs
++++ b/src/frameworks/uikit/ui_view.rs
+@@ -347,10 +347,17 @@ pub const CLASSES: ClassExports = objc_classes! {
+     // TODO: decode the various other UIView properties
+ 
+     let key_ns_string = get_static_str(env, "UIBounds");
+-    let bounds: CGRect = msg![env; coder decodeCGRectForKey:key_ns_string];
++    let mut bounds: CGRect = msg![env; coder decodeCGRectForKey:key_ns_string];
+ 
+     let key_ns_string = get_static_str(env, "UICenter");
+-    let center: CGPoint = msg![env; coder decodeCGPointForKey:key_ns_string];
++    let mut center: CGPoint = msg![env; coder decodeCGPointForKey:key_ns_string];
++
++    // Full-screen views in an iPad app's nib have the size of a real iPad.
++    if env.options.screen_size.is_some() && bounds.size == (CGSize { width: 768.0, height: 1024.0 }) {
++        let screen: id = msg_class![env; UIScreen mainScreen];
++        bounds = msg![env; screen bounds];
++        center = CGPoint { x: bounds.size.width / 2.0, y: bounds.size.height / 2.0 };
++    }
+ 
+     let key_ns_string = get_static_str(env, "UIHidden");
+     let hidden: bool = msg![env; coder decodeBoolForKey:key_ns_string];
+diff --git a/src/fs/bundle.rs b/src/fs/bundle.rs
+index ac98da3..e01eea3 100644
+--- a/src/fs/bundle.rs
++++ b/src/fs/bundle.rs
+@@ -267,6 +267,7 @@ impl IpaFileRef {
+             );
+             let mut buf = Vec::new();
+             file.read_to_end(&mut buf).unwrap();
++            crate::mc2::patch_file(file.name(), &mut buf);
+             Rc::from(buf)
+         });
+         let cached_file = Rc::clone(archive_cache.get(&self.index).unwrap());
+diff --git a/src/lib.rs b/src/lib.rs
+index fcfec3f..f01007b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -44,6 +44,7 @@ mod libc;
+ mod licenses;
+ mod mach_o;
+ mod matrix;
++mod mc2;
+ mod mem;
+ mod objc;
+ mod options;
+diff --git a/src/mc2.rs b/src/mc2.rs
+new file mode 100755
+index 0000000..ffe7088
+--- /dev/null
++++ b/src/mc2.rs
+@@ -0,0 +1,556 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! PC controls and HUD for Modern Combat 2: Black Pegasus HD 1.2.6
++//! (`--pc-mode`).
++//!
++//! Input is written to the variables the game's own touch controls write to,
++//! rather than being turned into touches. All addresses are for the one known
++//! version of the app, which is why [patch] checks the code it replaces.
++
++use crate::abi::{CallFromHost, GuestFunction};
++use crate::mem::{Mem, MutPtr, Ptr};
++use crate::window::PcButton;
++use crate::Environment;
++use sdl2::controller::Button as Pad;
++use sdl2::keyboard::Scancode as Key;
++use sdl2::mouse::MouseButton;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::time::Instant;
++
++const BUNDLE_ID: &str = "com.gameloft.Sandstorm2iPad";
++
++const GAMEPLAY_INSTANCE: u32 = 0x4e45b0;
++/// `Character::IsInIronSight() const`
++const IS_IN_IRON_SIGHT: u32 = 0x120e0;
++
++/// Guest address of two floats: right and backward, both from -1 to 1.
++static MOVE_AXES: AtomicU32 = AtomicU32::new(0);
++
++/// An index into the array that Hud::SetEvent() writes to, and the offset in
++/// `Hud` of the control that normally sends it. Scripts turn controls off, e.g.
++/// during the tutorial, and that has to apply to us too.
++type Action = (u32, u32);
++const FIRE: Action = (0x00, 0x644);
++const CROUCH: Action = (0x03, 0x658);
++const CONTEXT: [Action; 4] = [(0x04, 0x820), (0x05, 0x824), (0x06, 0x828), (0x07, 0x82c)];
++const MELEE: [Action; 2] = [(0x0b, 0x660), (0x0c, 0x660)];
++const LEAVE_COVER: Action = (0x0f, 0x640);
++const RELOAD: Action = (0x10, 0x5f8);
++const SWITCH_WEAPON: Action = (0x12, 0x5f8);
++const THROW: Action = (0x14, 0x668);
++const AIRSTRIKE: Action = (0x1c, 0x670);
++const TANK_ROCKET: Action = (0x18, 0x66c);
++const THROW_BACK: Action = (0x17, 0x65c);
++const GRENADE_TYPE: Action = (0x19, 0x668);
++const IRON_SIGHT: Action = (0x1a, 0x698);
++const PAUSE: Action = (0x1e, 0x5c0);
++const QUICK_TIME: Action = (0x22, 0x624);
++
++/// Everything the game shows an icon for when it's possible.
++const USE: [Action; 6] = [
++    (0x22, 0x620), // the object that's being looked at, e.g. a dropped weapon
++    CONTEXT[0],
++    CONTEXT[1],
++    CONTEXT[2],
++    CONTEXT[3],
++    (0x0d, 0x664),
++];
++
++/// Touch controls to hide: sticks and their containers, fire, iron sight,
++/// pause and iPod buttons. (Offsets of pointers in `Hud`.)
++const HIDDEN: [u32; 9] = [
++    0x640, 0x648, 0x64c, 0x650, 0x654, 0x644, 0x698, 0x5c0, 0x6a0,
++];
++
++#[derive(Default)]
++pub struct State {
++    last_frame: Option<Instant>,
++    last_log: Option<Instant>,
++    dumped_hud: u32,
++    hud_root: u32,
++    /// Original and changed X position of HUD controls that were moved.
++    hud_positions: HashMap<u32, (f32, f32)>,
++    aim_cooldown: u32,
++}
++
++fn read_u32(mem: &Mem, addr: u32) -> u32 {
++    mem.read(Ptr::<u32, true>::from_bits(addr))
++}
++fn read_u8(mem: &Mem, addr: u32) -> u8 {
++    mem.read(Ptr::<u8, true>::from_bits(addr))
++}
++fn read_f32(mem: &Mem, addr: u32) -> f32 {
++    mem.read(Ptr::<f32, true>::from_bits(addr))
++}
++fn write_f32(mem: &mut Mem, addr: u32, value: f32) {
++    mem.write(MutPtr::<f32>::from_bits(addr), value)
++}
++fn write_u8(mem: &mut Mem, addr: u32, value: u8) {
++    mem.write(MutPtr::<u8>::from_bits(addr), value)
++}
++
++/// Name and checksum (64-bit FNV-1a) of the file with the English texts.
++const TEXT_FILE: (&str, u64) = ("/data/texts/text.EN.lang", 0xfd69862fac8f1fdf);
++
++/// Position and length of texts that mention touch controls (and of a typo),
++/// and what to replace them with. This can't be longer than the original.
++#[rustfmt::skip]
++const TEXTS: &[(usize, usize, &str)] = &[
++    (13680, 52, "press <font color='#FF3300'>B</font>."),
++    (34962, 28, "CLICK TO CONTINUE"),
++    (46256, 143, "W, A, S, D: MOVE. MOUSE: LOOK. LEFT CLICK: FIRE.\nRIGHT CLICK: AIM. R: RELOAD. Q: SWITCH WEAPON.\nE: USE. C: CROUCH. G: GRENADE. V: KNIFE."),
++    (46431, 144, "THIS ONLY AFFECTS TOUCH CONTROLS.\nTHE KEYBOARD AND MOUSE ALWAYS WORK THE SAME WAY."),
++    (46611, 158, "THIS ONLY AFFECTS TOUCH CONTROLS.\nTHE KEYBOARD AND MOUSE ALWAYS WORK THE SAME WAY."),
++    (48901, 120, "SIMPLY PRESS G.\nTO USE A FLASHBANG, PRESS T TO SWITCH TO THE FLASHBANG ICON."),
++    (49168, 66, "PRESS B WHEN THIS ABILITY IS AVAILABLE."),
++    (50438, 47, "PRESS V WHEN THE KNIFE ICON APPEARS."),
++    (50508, 118, "PRESS Q OR USE THE MOUSE WHEEL TO SWITCH WEAPONS."),
++    (53791, 13, "Click to play"),
++    (94989, 145, "<b>Stand up</b> or <b>crouch</b> by pressing <font color='#FF3300'>C</font>."),
++    (95219, 80, "Press <font color='#FF3300'>V</font> to attack with the <b>knife</b>."),
++    (95384, 67, "<font color='#FF3300'>Left click</font> to fire the pistol."),
++    (95454, 61, "Hold <font color='#FF3300'>right click</font> to shoot"),
++    (95576, 82, "by <font color='#FF3300'>moving the mouse</font>."),
++    (95661, 82, "Use <font color='#FF3300'>W, A, S, D</font> to move around the cell."),
++    (95849, 4, "goal"),
++    (96136, 43, "by pressing <font color='#FF3300'>E</font>."),
++    (96198, 96, "by pressing <font color='#FF3300'>R</font>."),
++    (96312, 101, "with <font color='#FF3300'>Q</font> or the <font color='#FF3300'>mouse wheel</font>."),
++    (108251, 81, "by holding <font color='#FF3300'>Shift</font>."),
++    (108598, 63, "Press <font color='#FF3300'>G</font> to throw one."),
++    (108665, 66, "<font color='#FF3300'>Press T</font> to select"),
++    (109052, 55, "Press <font color='#FF3300'>E</font> to man"),
++];
++
++/// Called for every file that is read from the app's bundle. Changes only the
++/// copy in memory.
++pub fn patch_file(name: &str, data: &mut [u8]) {
++    let (text_file, checksum) = TEXT_FILE;
++    if MOVE_AXES.load(Ordering::Relaxed) == 0 || !name.ends_with(text_file) {
++        return;
++    }
++    let found = data.iter().fold(0xcbf29ce484222325, |hash: u64, &byte| {
++        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
++    });
++    if found != checksum {
++        log!("Warning: unknown version of {}, hints will mention touch controls.", name);
++        return;
++    }
++    for &(start, length, new) in TEXTS {
++        // The file has a table with the position of every string, so nothing
++        // may move: pull the rest of this string forward and pad with zeroes.
++        let end = start + data[start..].iter().position(|&byte| byte == 0).unwrap();
++        let mut string = new.as_bytes().to_vec();
++        string.extend_from_slice(&data[start + length..end]);
++        string.resize(end - start, 0);
++        data[start..end].copy_from_slice(&string);
++    }
++}
++
++/// Patch the app's code in memory. To be called before it starts running.
++/// Returns whether PC mode can be used.
++pub fn patch(mem: &mut Mem, bundle_id: &str) -> bool {
++    if bundle_id != BUNDLE_ID {
++        log!("Warning: --pc-mode doesn't support {}, ignoring.", bundle_id);
++        return false;
++    }
++    let axes = mem.alloc(8).to_bits();
++    let patches: &[(u32, u32, u32)] = &[
++        // Hud::UpdateMovementControls: read the axes from our variable rather
++        // than from the on-screen stick.
++        (0x73914, 0xe28d000c, 0xe59f0008), // ldr r0, [pc, #8]
++        (0x73918, 0xe5941640, 0xedd08a00), // vldr s17, [r0]
++        (0x7391c, 0xeb005453, 0xed909a01), // vldr s18, [r0, #4]
++        (0x73920, 0xeddd8a03, 0xeaffff3a), // b #0x73610
++        (0x73924, 0xed9d9a04, axes),
++        // Hud::SetHUDPositions and Hud::SaveHUDPositions: return immediately.
++        // Saved positions are absolute, so they'd break the wide layout.
++        (0x75260, 0xe92d40b0, 0xe12fff1e),
++        (0x75590, 0xe92d40f0, 0xe12fff1e),
++        // Hud::UpdateActions: always throw grenades and airstrike markers right
++        // away, as if "auto grenade" is on. Otherwise the game waits for a
++        // touch on the place to throw to.
++        (0x7d2fc, 0xe5d08009, 0xe3a08001), // mov r8, #1
++        (0x7d3fc, 0xe5d08009, 0xe3a08001),
++        (0x7d5cc, 0xe5d08009, 0xe3a08001),
++    ];
++    for &(addr, old, _) in patches {
++        let found = read_u32(mem, addr);
++        if found != old {
++            log!(
++                "Warning: --pc-mode disabled, unknown app version ({:#x} is {:#010x}, expected {:#010x}).",
++                addr, found, old
++            );
++            return false;
++        }
++    }
++    for &(addr, _, new) in patches {
++        mem.write(MutPtr::<u32>::from_bits(addr), new);
++    }
++    write_f32(mem, axes, 0.0);
++    write_f32(mem, axes + 4, 0.0);
++    MOVE_AXES.store(axes, Ordering::Relaxed);
++    log!("PC mode enabled.");
++    true
++}
++
++struct Game {
++    hud: u32,
++    player: u32,
++    playing: bool,
++    cutscene: bool,
++}
++
++fn find_game(mem: &Mem) -> Option<Game> {
++    let gameplay = read_u32(mem, GAMEPLAY_INSTANCE);
++    if gameplay == 0 {
++        return None;
++    }
++    let hud = read_u32(mem, gameplay + 0x18);
++    let world = read_u32(mem, gameplay + 0x30);
++    if hud == 0 || world == 0 {
++        return None;
++    }
++    let loaded = read_u32(mem, world + 0x41c) as i32 > 2 && read_u8(mem, world + 0x444) == 0;
++    let player = read_u32(mem, hud + 0x4c);
++    if !loaded || player == 0 || read_u32(mem, hud + 0x7ec) == 0 {
++        return None;
++    }
++    let paused = read_u8(mem, gameplay + 0x3e) != 0;
++    let cutscene = read_u8(mem, hud + 0x7d4) != 0;
++    let editing_layout = read_u8(mem, hud + 0x7d5) != 0;
++    let alive = read_f32(mem, player + 0x2a8) > 0.0;
++    Some(Game {
++        hud,
++        player,
++        playing: !paused && !cutscene && !editing_layout && alive,
++        cutscene: !paused && cutscene,
++    })
++}
++
++/// Log which events each control sends (instruction 1 of its script).
++fn log_hud_events(mem: &Mem, offset: u32, control: u32) {
++    let valid = |addr: u32| addr >= 0x1000 && addr % 4 == 0 && addr < 0x4000_0000;
++    if !valid(control) {
++        return;
++    }
++    let mut events = Vec::new();
++    for i in 0..read_u32(mem, control + 0x140).min(8) {
++        let op = read_u32(mem, control + 0x144 + i * 4);
++        events.push(("always", op, read_u32(mem, control + 0x164 + i * 4)));
++    }
++    let automat = read_u32(mem, control + 8);
++    let set = if valid(automat) { read_u32(mem, automat + 0x34) } else { 0 };
++    let states = if valid(set) { read_u32(mem, set + 4) } else { 0 };
++    let count = if valid(set) { read_u32(mem, set) } else { 0 };
++    for i in 0..count.min(16) {
++        let state = if valid(states) { read_u32(mem, states + i * 4) } else { 0 };
++        let data = if valid(state) { read_u32(mem, state + 4) } else { 0 };
++        if valid(data) {
++            for (name, at) in [("enter", 0x2c), ("leave", 0x34), ("during", 0x3c)] {
++                events.push((name, read_u32(mem, data + at), read_u32(mem, data + at + 4)));
++            }
++        }
++    }
++    events.retain(|&(_, op, _)| op == 1);
++    log!("HUD +{:#x} states {} events {:x?}", offset, count, events);
++}
++
++fn log_hud_tree(mem: &Mem, control: u32, depth: usize) {
++    if control == 0 || depth > 3 {
++        return;
++    }
++    log!(
++        "HUD {:indent$}{:#x} parent ({}, {}) relative ({}, {}) size {}x{} scale {}/{:#x} visible {} active {}",
++        "",
++        control,
++        read_f32(mem, control + 0xf8),
++        read_f32(mem, control + 0xfc),
++        read_f32(mem, control + 0xd0),
++        read_f32(mem, control + 0xd4),
++        read_u32(mem, control + 0x108) as i32,
++        read_u32(mem, control + 0x10c) as i32,
++        read_u32(mem, control + 0x58) as i32,
++        read_u32(mem, control + 0x58),
++        read_u8(mem, control + 0x38),
++        read_u8(mem, control + 0x60),
++        indent = depth * 2
++    );
++    for child in children(mem, control) {
++        log_hud_tree(mem, child, depth + 1);
++    }
++}
++
++/// Offsets in `Hud` of the pictures that cover the screen when the player is hurt.
++const DAMAGE_OVERLAYS: [u32; 2] = [0x628, 0x62c];
++
++/// The HUD is laid out for a 1024 pixel wide screen. Move its parts so they
++/// have the same distance to the edge or centre they were closest to.
++fn lay_out_hud(
++    mem: &mut Mem,
++    positions: &mut HashMap<u32, (f32, f32)>,
++    parent: u32,
++    extra: f32,
++    depth: usize,
++) {
++    for control in children(mem, parent) {
++        let x = read_f32(mem, control + 0xd0);
++        let is_group = x == 0.0
++            && read_f32(mem, control + 0xd4) == 0.0
++            && read_u32(mem, control + 0x108) == u32::MAX;
++        if is_group && depth < 3 {
++            lay_out_hud(mem, positions, control, extra, depth + 1);
++            continue;
++        }
++        if let Some(&(original, moved)) = positions.get(&control) {
++            // Any other value was set by the game to follow something in the
++            // 3D world, and is already right for the wide screen.
++            if x == original {
++                write_f32(mem, control + 0xd0, moved);
++            }
++            continue;
++        }
++        // Positions are in units of the control's own scale (a percentage).
++        let scale = read_u32(mem, control + 0x58) as i32 as f32 / 100.0;
++        if !(0.1..10.0).contains(&scale) {
++            continue;
++        }
++        let shift = match x * scale / 1024.0 {
++            ..0.4 => 0.0,
++            0.8.. => extra,
++            _ => extra / 2.0,
++        };
++        let moved = x + shift / scale;
++        positions.insert(control, (x, moved));
++        write_f32(mem, control + 0xd0, moved);
++    }
++}
++
++fn children(mem: &Mem, control: u32) -> Vec<u32> {
++    if control == 0 {
++        return Vec::new();
++    }
++    let array = read_u32(mem, control + 0x6c);
++    if array == 0 {
++        return Vec::new();
++    }
++    (0..read_u32(mem, control + 0x68).min(200))
++        .map(|i| read_u32(mem, array + i * 4))
++        .filter(|&child| child != 0)
++        .collect()
++}
++
++/// The buttons for taking a weapon from a rack. `Hud` has no pointers to them,
++/// but they are in the same group as the context buttons, right before them.
++fn rack_buttons(mem: &Mem, hud: u32) -> Vec<u32> {
++    let first_context = read_u32(mem, hud + CONTEXT[0].1);
++    children(mem, read_u32(mem, hud + 0x5bc))
++        .into_iter()
++        .map(|group| children(mem, group))
++        .find(|group| group.get(3) == Some(&first_context))
++        .map_or(Vec::new(), |mut group| {
++            group.truncate(3);
++            group
++        })
++}
++
++/// Do what a control does, if it's active. Returns whether it was.
++fn send(mem: &mut Mem, hud: u32, (event, control): Action) -> bool {
++    let control = read_u32(mem, hud + control);
++    let active = control != 0 && read_u8(mem, control + 0x60) != 0;
++    if active {
++        let events = read_u32(mem, hud + 0x7ec);
++        write_u8(mem, events + event, 1);
++    }
++    active
++}
++
++/// Called once per frame, on the thread that runs the game loop.
++pub fn update(env: &mut Environment, state: &mut State) {
++    let now = Instant::now();
++    let dt = state
++        .last_frame
++        .replace(now)
++        .map_or(0.0, |last| (now - last).as_secs_f32().min(0.1));
++
++    let game = find_game(&env.mem);
++    let options = &env.options;
++    let sensitivity = options.pc_sensitivity;
++    let debug = options.pc_debug;
++
++    let Some(window) = env.window.as_mut() else {
++        return;
++    };
++    let screen_width = window.device_family().portrait_size().1 as f32;
++    window.pc.want_capture = game.as_ref().is_some_and(|game| game.playing);
++    window.pc.cutscene = game.as_ref().is_some_and(|game| game.cutscene);
++    let presses = std::mem::take(&mut window.pc.presses);
++    let (look_x, look_y) = std::mem::take(&mut window.pc.look);
++    let held = window.pc.held.clone();
++    let [pad_move, pad_look, triggers] = window.pc_pad_axes();
++    let axes = MOVE_AXES.load(Ordering::Relaxed);
++
++    let Some(Game {
++        hud,
++        player,
++        playing,
++        ..
++    }) = game
++    else {
++        // The next HUD may be created at the same address.
++        state.hud_root = 0;
++        return;
++    };
++
++    let is_in_iron_sight = GuestFunction::from_addr_with_thumb_bit(IS_IN_IRON_SIGHT);
++    let aiming = playing && {
++        let result: u32 = is_in_iron_sight.call_from_host(env, (player,));
++        result & 0xff != 0
++    };
++
++    if debug {
++        for press in &presses {
++            log!("PC press {:?} playing {}", press, playing);
++        }
++        if state
++            .last_log
++            .is_none_or(|last| (now - last).as_secs_f32() > 0.25)
++        {
++            state.last_log = Some(now);
++            log!(
++                "PC hud {:#x} player {:#x} playing {} pitch {} yaw {} aim {} hp {}",
++                hud,
++                player,
++                playing,
++                read_f32(&env.mem, hud + 0x7a8),
++                read_f32(&env.mem, hud + 0x7b0),
++                aiming as u8,
++                read_f32(&env.mem, player + 0x2a8),
++            );
++        }
++        let dump_again = presses.contains(&PcButton::Key(Key::F12));
++        if playing && (state.dumped_hud != hud || dump_again) {
++            state.dumped_hud = hud;
++            log_hud_tree(&env.mem, read_u32(&env.mem, hud + 0x5bc), 0);
++            for offset in (0x5c0..0x6a8).step_by(4).chain((0x820..0x830).step_by(4)) {
++                log!("HUD +{:#x} = {:#x}", offset, read_u32(&env.mem, hud + offset));
++                log_hud_events(&env.mem, offset, read_u32(&env.mem, hud + offset));
++            }
++        }
++    }
++
++    let mem = &mut env.mem;
++    let root = read_u32(mem, hud + 0x5bc);
++    if screen_width > 1024.0 && root != 0 {
++        if state.hud_root != root {
++            state.hud_root = root;
++            state.hud_positions.clear();
++        }
++        for offset in DAMAGE_OVERLAYS {
++            let control = read_u32(mem, hud + offset);
++            if control != 0 {
++                // Stretch it, and keep its position.
++                let x = read_f32(mem, control + 0xd0);
++                state.hud_positions.entry(control).or_insert((x, x));
++                let sprite = read_u32(mem, control + 0x18);
++                if sprite != 0 {
++                    // The game's sprites are made for a 480x320 screen.
++                    write_f32(mem, sprite + 0x44, screen_width / 480.0);
++                }
++            }
++        }
++        lay_out_hud(mem, &mut state.hud_positions, root, screen_width - 1024.0, 0);
++    }
++    for offset in HIDDEN {
++        let control = read_u32(mem, hud + offset);
++        if control != 0 {
++            write_u8(mem, control + 0x38, 0);
++            write_u8(mem, control + 0x139, 0);
++        }
++    }
++
++    if !playing {
++        write_f32(mem, axes, 0.0);
++        write_f32(mem, axes + 4, 0.0);
++        if !presses.is_empty() {
++            send(mem, hud, QUICK_TIME);
++        }
++        return;
++    }
++
++    // Movement
++    let key = |key| held.contains(&PcButton::Key(key)) as i32 as f32;
++    let mut x = key(Key::D) - key(Key::A) + pad_move.0;
++    let mut y = key(Key::S) - key(Key::W) + pad_move.1;
++    let length = x.hypot(y);
++    if length > 1.0 {
++        (x, y) = (x / length, y / length);
++    }
++    if held.contains(&PcButton::Key(Key::LShift)) {
++        (x, y) = (x * 0.4, y * 0.4);
++    }
++    write_f32(mem, axes, x);
++    write_f32(mem, axes + 4, y);
++
++    // Looking around. The game multiplies this by 0.13 (less when aiming) to
++    // get radians, and resets it every frame.
++    let curve = |v: f32| v * v.abs();
++    let dx = look_x * 0.0022 * sensitivity + curve(pad_look.0) * 3.2 * dt;
++    let dy = look_y * 0.0022 * sensitivity + curve(pad_look.1) * 2.2 * dt;
++    if dx != 0.0 || dy != 0.0 {
++        for (offset, delta) in [(0x7c0, dx), (0x7c4, dy)] {
++            let old = read_f32(mem, hud + offset);
++            write_f32(mem, hud + offset, old + delta / 0.13);
++        }
++        // Postpone the automatic levelling of the camera.
++        mem.write(MutPtr::<i32>::from_bits(hud + 0x7d8), 3000);
++    }
++
++    // Actions
++    if held.contains(&PcButton::Mouse(MouseButton::Left)) || triggers.1 > 0.4 {
++        send(mem, hud, FIRE);
++    }
++    for press in presses {
++        let actions: &[Action] = match press {
++            PcButton::Key(Key::C | Key::LCtrl) | PcButton::Pad(Pad::B) => &[CROUCH],
++            PcButton::Key(Key::R) | PcButton::Pad(Pad::X) => &[RELOAD],
++            PcButton::Key(Key::Q) | PcButton::Wheel | PcButton::Pad(Pad::Y) => &[SWITCH_WEAPON],
++            PcButton::Key(Key::G) | PcButton::Pad(Pad::RightShoulder) => {
++                &[THROW_BACK, THROW, TANK_ROCKET]
++            }
++            PcButton::Key(Key::B) | PcButton::Pad(Pad::DPadUp) => &[AIRSTRIKE],
++            PcButton::Mouse(MouseButton::Right) => &[TANK_ROCKET],
++            PcButton::Key(Key::T) | PcButton::Pad(Pad::LeftShoulder) => &[GRENADE_TYPE],
++            PcButton::Key(Key::V) | PcButton::Pad(Pad::RightStick) => &MELEE,
++            PcButton::Key(Key::E | Key::F) | PcButton::Pad(Pad::A) => &USE,
++            PcButton::Key(Key::Space) => &[LEAVE_COVER],
++            PcButton::Key(Key::Escape | Key::P) | PcButton::Pad(Pad::Start) => &[PAUSE],
++            _ => &[],
++        };
++        for &action in actions {
++            send(mem, hud, action);
++        }
++        if actions == USE {
++            for (i, button) in rack_buttons(mem, hud).into_iter().enumerate() {
++                // Active and touchable. Locked weapons aren't touchable.
++                if read_u8(mem, button + 0x60) != 0 && read_u8(mem, button + 0x62) != 0 {
++                    let events = read_u32(mem, hud + 0x7ec);
++                    write_u8(mem, events + 0x08 + i as u32, 1);
++                    break;
++                }
++            }
++        }
++    }
++
++    // The game only has a toggle for this, so press it until the state is the
++    // wanted one. The wait is for the animation and for weapons without sights.
++    let want_aim = held.contains(&PcButton::Mouse(MouseButton::Right)) || triggers.0 > 0.4;
++    state.aim_cooldown = state.aim_cooldown.saturating_sub(1);
++    if want_aim != aiming && state.aim_cooldown == 0 && send(mem, hud, IRON_SIGHT) {
++        state.aim_cooldown = 30;
++    }
++}
+diff --git a/src/options.rs b/src/options.rs
+index 7f13c7f..756229f 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -38,6 +38,10 @@ pub struct Options {
+     pub device_family: Option<DeviceFamily>,
+     pub initial_orientation: DeviceOrientation,
+     pub scale_hack: NonZeroU32,
++    /// The inner [None] means the size should match the display.
++    pub screen_size: Option<Option<(u32, u32)>>,
++    /// Address, expected word, new word.
++    pub memory_patches: Vec<(u32, u32, u32)>,
+     pub deadzone: f32,
+     pub analog_stick_tilt_controls: bool,
+     pub x_tilt_range: f32,
+@@ -47,6 +51,17 @@ pub struct Options {
+     pub button_to_touch: HashMap<Button, (f32, f32)>,
+     pub dpad_to_touch: Option<(f32, f32, f32, f32)>,
+     pub stick_to_touch: Option<(f32, f32, f32, f32)>,
++    pub key_to_touch: Vec<(String, (f32, f32))>,
++    pub wasd_to_touch: Option<(f32, f32, f32, f32)>,
++    pub mouse_look: Option<(f32, f32, f32, f32)>,
++    pub pc_mode: bool,
++    pub pc_sensitivity: f32,
++    /// How fast the camera turns while the cursor is at the edge of the window,
++    /// in pixels per second. [None] if the mouse is captured instead.
++    pub pc_edge_speed: Option<f32>,
++    /// Windows path of the script for [crate::window]'s PC helper.
++    pub pc_helper: Option<String>,
++    pub pc_debug: bool,
+     pub stabilize_virtual_cursor: Option<(f32, f32)>,
+     pub gles1_implementation: Option<GLESImplementation>,
+     pub direct_memory_access: bool,
+@@ -71,6 +86,8 @@ impl Default for Options {
+             device_family: None,
+             initial_orientation: DeviceOrientation::Portrait,
+             scale_hack: NonZeroU32::new(1).unwrap(),
++            screen_size: None,
++            memory_patches: Vec::new(),
+             analog_stick_tilt_controls: true,
+             deadzone: 0.1,
+             x_tilt_range: 60.0,
+@@ -80,6 +97,14 @@ impl Default for Options {
+             button_to_touch: HashMap::new(),
+             dpad_to_touch: None,
+             stick_to_touch: None,
++            key_to_touch: Vec::new(),
++            wasd_to_touch: None,
++            mouse_look: None,
++            pc_mode: false,
++            pc_sensitivity: 1.0,
++            pc_edge_speed: None,
++            pc_helper: None,
++            pc_debug: false,
+             stabilize_virtual_cursor: None,
+             gles1_implementation: None,
+             direct_memory_access: true,
+@@ -130,6 +155,26 @@ impl Options {
+             self.scale_hack = value
+                 .parse()
+                 .map_err(|_| "Invalid scale hack factor".to_string())?;
++        } else if arg == "--screen-size=auto" {
++            self.screen_size = Some(None);
++        } else if let Some(value) = arg.strip_prefix("--screen-size=") {
++            let err = || "--screen-size= requires a size like 1366x768".to_string();
++            let (width, height) = value.split_once('x').ok_or_else(err)?;
++            let parse = |s: &str| s.parse().ok().filter(|n| (320..=4096).contains(n));
++            self.screen_size = Some(Some((
++                parse(width).ok_or_else(err)?,
++                parse(height).ok_or_else(err)?,
++            )));
++        } else if let Some(value) = arg.strip_prefix("--patch=") {
++            let words: Vec<u32> = value
++                .split(',')
++                .map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16))
++                .collect::<Result<_, _>>()
++                .map_err(|_| "Invalid --patch=".to_string())?;
++            let [addr, old, new] = words[..] else {
++                return Err("--patch= requires an address, old word and new word".to_string());
++            };
++            self.memory_patches.push((addr, old, new));
+         } else if arg == "--disable-analog-stick-tilt-controls" {
+             self.analog_stick_tilt_controls = false;
+         } else if let Some(value) = arg.strip_prefix("--deadzone=") {
+@@ -179,6 +224,50 @@ impl Options {
+                 .map_err(|_| "--stick-to-touch= requires four values".to_string())?;
+ 
+             self.stick_to_touch = Some((nums[0], nums[1], nums[2], nums[3]));
++        } else if let Some(values) = arg.strip_prefix("--key-to-touch=") {
++            let err = || "--key-to-touch= requires a key name, X and Y".to_string();
++            let [key, x, y] = values.split(',').collect::<Vec<_>>()[..] else {
++                return Err(err());
++            };
++            let x: f32 = x.parse().map_err(|_| err())?;
++            let y: f32 = y.parse().map_err(|_| err())?;
++            self.key_to_touch.push((key.to_string(), (x, y)));
++        } else if let Some(values) = arg.strip_prefix("--wasd-to-touch=") {
++            let nums: [f32; 4] = values
++                .split(',')
++                .map(|s| s.parse::<f32>())
++                .collect::<Result<Vec<_>, _>>()
++                .map_err(|_| "invalid --wasd-to-touch".to_string())?
++                .try_into()
++                .map_err(|_| "--wasd-to-touch= requires four values".to_string())?;
++
++            self.wasd_to_touch = Some((nums[0], nums[1], nums[2], nums[3]));
++        } else if let Some(values) = arg.strip_prefix("--mouse-look=") {
++            let nums: [f32; 4] = values
++                .split(',')
++                .map(|s| s.parse::<f32>())
++                .collect::<Result<Vec<_>, _>>()
++                .map_err(|_| "invalid --mouse-look".to_string())?
++                .try_into()
++                .map_err(|_| "--mouse-look= requires four values".to_string())?;
++
++            self.mouse_look = Some((nums[0], nums[1], nums[2], nums[3]));
++        } else if arg == "--pc-mode" {
++            self.pc_mode = true;
++        } else if arg == "--pc-debug" {
++            self.pc_debug = true;
++        } else if let Some(value) = arg.strip_prefix("--pc-sensitivity=") {
++            self.pc_sensitivity = value
++                .parse()
++                .map_err(|_| "Invalid --pc-sensitivity=".to_string())?;
++        } else if let Some(value) = arg.strip_prefix("--pc-edge-speed=") {
++            self.pc_edge_speed = Some(
++                value
++                    .parse()
++                    .map_err(|_| "Invalid --pc-edge-speed=".to_string())?,
++            );
++        } else if let Some(value) = arg.strip_prefix("--pc-helper=") {
++            self.pc_helper = Some(value.to_string());
+         } else if let Some(values) = arg.strip_prefix("--dpad-to-touch=") {
+             let nums: [f32; 4] = values
+                 .split(',')
+diff --git a/src/window.rs b/src/window.rs
+index d4eae99..4bafc86 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -29,6 +29,11 @@ use std::num::NonZeroU32;
+ use std::ptr::null_mut;
+ use std::time::{Duration, Instant};
+ 
++mod pc_helper;
++
++/// Portrait size set with `--screen-size=`.
++static IPAD_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
++
+ #[allow(non_camel_case_types)]
+ #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+ pub enum DeviceFamily {
+@@ -44,7 +49,7 @@ impl DeviceFamily {
+     pub fn portrait_size(&self) -> (u32, u32) {
+         match self {
+             DeviceFamily::iPhone => (320, 480),
+-            DeviceFamily::iPad => (768, 1024),
++            DeviceFamily::iPad => IPAD_SIZE.get().copied().unwrap_or((768, 1024)),
+         }
+     }
+ }
+@@ -129,6 +134,9 @@ pub enum FingerId {
+     ButtonToTouch(crate::options::Button),
+     StickToTouch,
+     DpadToTouch,
++    KeyToTouch(usize),
++    WasdToTouch,
++    MouseLook,
+ }
+ pub type Coords = (f32, f32);
+ 
+@@ -210,6 +218,488 @@ fn surface_from_image(image: &Image) -> Surface<'_> {
+     surface
+ }
+ 
++/// Something that can be pressed in `--pc-mode`.
++#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
++pub enum PcButton {
++    Key(sdl2::keyboard::Scancode),
++    Mouse(MouseButton),
++    Wheel,
++    Pad(sdl2::controller::Button),
++}
++
++/// Input for `--pc-mode`, see [crate::mc2].
++#[derive(Default)]
++pub struct PcInput {
++    /// Set by [crate::mc2]: send input to it rather than turning it into
++    /// touches.
++    pub want_capture: bool,
++    /// Set by [crate::mc2]: a cutscene is playing.
++    pub cutscene: bool,
++    capturing: bool,
++    skipping: bool,
++    pub held: std::collections::HashSet<PcButton>,
++    pub presses: Vec<PcButton>,
++    /// Accumulated mouse movement
++    pub look: (f32, f32),
++    cursor: (i32, i32),
++    last_poll: Option<Instant>,
++    helper_started: bool,
++    helper: Option<pc_helper::PcHelper>,
++}
++
++impl Window {
++    /// Left stick, right stick, and triggers.
++    pub fn pc_pad_axes(&self) -> [(f32, f32); 3] {
++        use sdl2::controller::Axis;
++        const DEADZONE: f32 = 0.15;
++        let stick = |x: Axis, y: Axis| {
++            let (mut out_x, mut out_y) = (0.0, 0.0);
++            for controller in &self.controllers {
++                let x = controller.axis(x) as f32 / i16::MAX as f32;
++                let y = controller.axis(y) as f32 / i16::MAX as f32;
++                let length = x.hypot(y);
++                if length > DEADZONE {
++                    let scale = ((length - DEADZONE) / (1.0 - DEADZONE)).min(1.0) / length;
++                    out_x += x * scale;
++                    out_y += y * scale;
++                }
++            }
++            (out_x.clamp(-1.0, 1.0), out_y.clamp(-1.0, 1.0))
++        };
++        let mut axes = [
++            stick(Axis::LeftX, Axis::LeftY),
++            stick(Axis::RightX, Axis::RightY),
++            stick(Axis::TriggerLeft, Axis::TriggerRight),
++        ];
++        if let Some(helper) = &self.pc.helper {
++            for (axis, value) in axes.iter_mut().zip(helper.axes.chunks_exact(2)) {
++                let length = value[0].hypot(value[1]);
++                if length > DEADZONE {
++                    let scale = ((length - DEADZONE) / (1.0 - DEADZONE)).min(1.0) / length;
++                    axis.0 = (axis.0 + value[0] * scale).clamp(-1.0, 1.0);
++                    axis.1 = (axis.1 + value[1] * scale).clamp(-1.0, 1.0);
++                }
++            }
++        }
++        axes
++    }
++
++    /// Start or stop capturing input, and handle the mouse being at the edge of
++    /// the window. Called once per poll.
++    fn update_pc_input(&mut self, options: &Options, transform: TransformCoords) {
++        let now = Instant::now();
++        let elapsed = self
++            .pc
++            .last_poll
++            .replace(now)
++            .map_or(0.0, |last| (now - last).as_secs_f32().min(0.1));
++        if !self.pc.helper_started {
++            self.pc.helper_started = true;
++            self.pc.helper = options
++                .pc_helper
++                .as_ref()
++                .and_then(|script| pc_helper::PcHelper::start(script));
++        }
++        if self.pc.helper.is_some() {
++            use sdl2::event::Event as E;
++            let helper = self.pc.helper.as_mut().unwrap();
++            let changes = helper.poll();
++            let look = std::mem::take(&mut helper.look);
++            if self.pc.capturing {
++                self.pc.look.0 += look.0;
++                self.pc.look.1 += look.1;
++            }
++            if changes.is_none() {
++                self.pc.helper = None;
++            }
++            for (button, down) in changes.unwrap_or_default() {
++                let (timestamp, which) = (0, 0);
++                let event = if down {
++                    E::ControllerButtonDown { timestamp, which, button }
++                } else {
++                    E::ControllerButtonUp { timestamp, which, button }
++                };
++                self.handle_pc_event(&event, transform);
++            }
++        }
++        if self.pc.want_capture != self.pc.capturing {
++            self.pc.capturing = self.pc.want_capture;
++            // The button may still be held, but its release won't get here.
++            if std::mem::take(&mut self.pc.skipping) {
++                self.push_skip_touch(false, transform);
++            }
++            // Keys that are already held don't get another event.
++            self.pc.held = self
++                .event_pump
++                .keyboard_state()
++                .pressed_scancodes()
++                .map(PcButton::Key)
++                .collect();
++            self.pc.presses.clear();
++            self.pc.look = (0.0, 0.0);
++            let (width, height) = self.window.size();
++            self.pc.cursor = (width as i32 / 2, height as i32 / 2);
++            let mouse = self._sdl_ctx.mouse();
++            if options.pc_edge_speed.is_none() {
++                mouse.set_relative_mouse_mode(self.pc.capturing);
++            }
++            mouse.show_cursor(!self.pc.capturing);
++            if let Some(helper) = self.pc.helper.as_mut() {
++                helper.set_capture(self.pc.capturing);
++            }
++            self.virtual_cursor_last = None;
++        }
++        let has_helper = self.pc.helper.as_ref().is_some_and(|helper| helper.ready);
++        if let (true, false, Some(speed)) = (self.pc.capturing, has_helper, options.pc_edge_speed) {
++            const MARGIN: i32 = 8;
++            let (width, height) = self.window.size();
++            let edge = |pos: i32, size: u32| {
++                (pos >= size as i32 - MARGIN) as i32 as f32 - (pos < MARGIN) as i32 as f32
++            };
++            self.pc.look.0 += edge(self.pc.cursor.0, width) * speed * elapsed;
++            self.pc.look.1 += edge(self.pc.cursor.1, height) * speed * elapsed;
++        }
++    }
++
++    /// Touch the button for skipping cutscenes, in the top-right corner.
++    fn push_skip_touch(&mut self, down: bool, transform: TransformCoords) {
++        let (width, height) = size_for_orientation(
++            self.device_family,
++            self.device_orientation,
++            NonZeroU32::new(1).unwrap(),
++        );
++        let pos = (width as f32 * 0.928, height as f32 * 0.056);
++        let kind = if down {
++            Event::TouchesDown
++        } else {
++            Event::TouchesUp
++        };
++        self.push_touch(kind, FingerId::KeyToTouch(usize::MAX), pos, transform);
++    }
++
++    /// Returns [true] if the event was consumed.
++    fn handle_pc_event(
++        &mut self,
++        event: &sdl2::event::Event,
++        transform: TransformCoords,
++    ) -> bool {
++        use sdl2::event::{Event as E, WindowEvent};
++        use sdl2::keyboard::Scancode;
++
++        let (button, down) = match *event {
++            E::KeyDown {
++                scancode: Some(key),
++                repeat,
++                ..
++            } => {
++                if repeat {
++                    return self.pc.capturing;
++                }
++                (PcButton::Key(key), true)
++            }
++            E::KeyUp {
++                scancode: Some(key),
++                ..
++            } => (PcButton::Key(key), false),
++            E::MouseButtonDown { mouse_btn, .. } => (PcButton::Mouse(mouse_btn), true),
++            E::MouseButtonUp { mouse_btn, .. } => (PcButton::Mouse(mouse_btn), false),
++            E::ControllerButtonDown { button, .. } => (PcButton::Pad(button), true),
++            E::ControllerButtonUp { button, .. } => (PcButton::Pad(button), false),
++            E::ControllerAxisMotion { .. } => return self.pc.capturing,
++            E::MouseWheel { y, .. } if self.pc.capturing => {
++                if y != 0 {
++                    self.pc.presses.push(PcButton::Wheel);
++                }
++                return true;
++            }
++            E::MouseMotion {
++                x, y, xrel, yrel, ..
++            } if self.pc.capturing => {
++                self.pc.cursor = (x, y);
++                if !self.pc.helper.as_ref().is_some_and(|helper| helper.ready) {
++                    self.pc.look.0 += xrel as f32;
++                    self.pc.look.1 += yrel as f32;
++                }
++                return true;
++            }
++            E::Window {
++                win_event: WindowEvent::FocusLost,
++                ..
++            } => {
++                self.pc.held.clear();
++                // Don't keep turning if the cursor left through an edge.
++                let (width, height) = self.window.size();
++                self.pc.cursor = (width as i32 / 2, height as i32 / 2);
++                return false;
++            }
++            _ => return false,
++        };
++
++        if !self.pc.capturing {
++            let quick_time = matches!(
++                button,
++                PcButton::Key(Scancode::E | Scancode::F)
++                    | PcButton::Pad(sdl2::controller::Button::X)
++            );
++            if quick_time && self.pc.cutscene {
++                if down {
++                    self.pc.presses.push(button);
++                }
++                return true;
++            }
++            let skip = matches!(
++                button,
++                PcButton::Key(Scancode::Space | Scancode::Return | Scancode::Escape)
++                    | PcButton::Pad(sdl2::controller::Button::A)
++            );
++            if skip && self.pc.skipping != down && (self.pc.cutscene || !down) {
++                self.pc.skipping = down;
++                self.push_skip_touch(down, transform);
++                return true;
++            }
++            return false;
++        }
++        if down {
++            self.pc.held.insert(button);
++            self.pc.presses.push(button);
++            true
++        } else {
++            // If it was pressed before capturing began, a touch has to end.
++            self.pc.held.remove(&button) || !matches!(button, PcButton::Mouse(_))
++        }
++    }
++}
++
++/// State for `--key-to-touch=`, `--wasd-to-touch=` and `--mouse-look=`.
++#[derive(Default)]
++struct KeyboardMouseState {
++    /// Toggled with the Tab key.
++    enabled: bool,
++    /// Indices into `key_to_touch` on [Options].
++    keys_held: Vec<usize>,
++    /// W, A, S, D
++    wasd_held: [bool; 4],
++    wasd_active: bool,
++    look_pos: Option<(f32, f32)>,
++    look_delta: (f32, f32),
++    cursor: (i32, i32),
++    last_update: Option<Instant>,
++}
++
++type TransformCoords = fn(&Window, (f32, f32), bool) -> Coords;
++
++impl Window {
++    fn push_touch(
++        &mut self,
++        kind: fn(HashMap<FingerId, Coords>) -> Event,
++        finger: FingerId,
++        pos: (f32, f32),
++        transform: TransformCoords,
++    ) {
++        let coords = transform(self, pos, true);
++        self.event_queue
++            .push_back(kind(HashMap::from([(finger, coords)])));
++    }
++
++    /// Returns [true] if the event was consumed.
++    fn handle_keyboard_mouse_event(
++        &mut self,
++        event: &sdl2::event::Event,
++        options: &Options,
++        transform: TransformCoords,
++    ) -> bool {
++        use sdl2::event::{Event as E, WindowEvent};
++        use sdl2::keyboard::Keycode;
++
++        if options.key_to_touch.is_empty()
++            && options.wasd_to_touch.is_none()
++            && options.mouse_look.is_none()
++        {
++            return false;
++        }
++
++        match event {
++            E::KeyDown {
++                keycode: Some(Keycode::Tab),
++                repeat: false,
++                ..
++            } => {
++                let enable = !self.keyboard_mouse.enabled;
++                self.set_keyboard_mouse_enabled(enable, options, transform);
++                return true;
++            }
++            E::Window {
++                win_event: WindowEvent::FocusLost,
++                ..
++            } => {
++                self.set_keyboard_mouse_enabled(false, options, transform);
++                return false;
++            }
++            _ => (),
++        }
++        if !self.keyboard_mouse.enabled {
++            return false;
++        }
++
++        let (name, down) = match event {
++            E::KeyDown {
++                keycode: Some(key), ..
++            } => (key.name(), true),
++            E::KeyUp {
++                keycode: Some(key), ..
++            } => (key.name(), false),
++            E::MouseButtonDown { mouse_btn, .. } => (format!("Mouse{mouse_btn:?}"), true),
++            E::MouseButtonUp { mouse_btn, .. } => (format!("Mouse{mouse_btn:?}"), false),
++            E::MouseMotion {
++                x, y, xrel, yrel, ..
++            } => {
++                self.keyboard_mouse.cursor = (*x, *y);
++                self.keyboard_mouse.look_delta.0 += *xrel as f32;
++                self.keyboard_mouse.look_delta.1 += *yrel as f32;
++                return true;
++            }
++            E::TextInput { .. } => return true,
++            _ => return false,
++        };
++
++        if let Some(region) = options.wasd_to_touch {
++            if let Some(idx) = ["W", "A", "S", "D"].iter().position(|&k| k == name) {
++                if self.keyboard_mouse.wasd_held[idx] != down {
++                    self.keyboard_mouse.wasd_held[idx] = down;
++                    self.update_wasd(region, transform);
++                }
++                return true;
++            }
++        }
++
++        for (idx, (key, pos)) in options.key_to_touch.iter().enumerate() {
++            if *key != name {
++                continue;
++            }
++            let finger = FingerId::KeyToTouch(idx);
++            let held = self.keyboard_mouse.keys_held.contains(&idx);
++            if down && !held {
++                self.keyboard_mouse.keys_held.push(idx);
++                self.push_touch(Event::TouchesDown, finger, *pos, transform);
++            } else if !down && held {
++                self.keyboard_mouse.keys_held.retain(|&i| i != idx);
++                self.push_touch(Event::TouchesUp, finger, *pos, transform);
++            }
++        }
++        true
++    }
++
++    fn update_wasd(&mut self, (x, y, w, h): (f32, f32, f32, f32), transform: TransformCoords) {
++        let [up, left, down, right] = self.keyboard_mouse.wasd_held.map(|b| b as i32 as f32);
++        let (dx, dy) = (right - left, down - up);
++        let center = (x + w / 2.0, y + h / 2.0);
++        let len = dx.hypot(dy);
++        if len == 0.0 {
++            if self.keyboard_mouse.wasd_active {
++                self.keyboard_mouse.wasd_active = false;
++                self.push_touch(Event::TouchesUp, FingerId::WasdToTouch, center, transform);
++            }
++            return;
++        }
++        if !self.keyboard_mouse.wasd_active {
++            self.keyboard_mouse.wasd_active = true;
++            self.push_touch(Event::TouchesDown, FingerId::WasdToTouch, center, transform);
++        }
++        let pos = (
++            center.0 + dx / len * w / 2.0,
++            center.1 + dy / len * h / 2.0,
++        );
++        self.push_touch(Event::TouchesMove, FingerId::WasdToTouch, pos, transform);
++    }
++
++    fn set_keyboard_mouse_enabled(
++        &mut self,
++        enable: bool,
++        options: &Options,
++        transform: TransformCoords,
++    ) {
++        if self.keyboard_mouse.enabled == enable {
++            return;
++        }
++        log!(
++            "Keyboard and mouse controls {}.",
++            if enable { "on" } else { "off" }
++        );
++        // Release everything that is being held.
++        for idx in std::mem::take(&mut self.keyboard_mouse.keys_held) {
++            let pos = options.key_to_touch[idx].1;
++            self.push_touch(Event::TouchesUp, FingerId::KeyToTouch(idx), pos, transform);
++        }
++        self.keyboard_mouse.wasd_held = [false; 4];
++        if let Some(region) = options.wasd_to_touch {
++            self.update_wasd(region, transform);
++        }
++        if let Some(pos) = self.keyboard_mouse.look_pos {
++            self.push_touch(Event::TouchesUp, FingerId::MouseLook, pos, transform);
++        }
++        if options.mouse_look.is_some_and(|(_, _, _, edge)| edge == 0.0) {
++            self._sdl_ctx.mouse().set_relative_mouse_mode(enable);
++        }
++        let mouse_state = self.event_pump.mouse_state();
++        self.keyboard_mouse = KeyboardMouseState {
++            enabled: enable,
++            cursor: (mouse_state.x(), mouse_state.y()),
++            ..Default::default()
++        };
++    }
++
++    /// Turn accumulated mouse movement into a drag. Called once per poll.
++    fn update_mouse_look(&mut self, options: &Options, transform: TransformCoords) {
++        /// How far the finger may get from its starting point before it is
++        /// lifted and put back there.
++        const MAX_DISTANCE: f32 = 150.0;
++
++        let Some((x, y, sensitivity, edge_speed)) = options.mouse_look else {
++            return;
++        };
++        if !self.keyboard_mouse.enabled {
++            return;
++        }
++        let now = Instant::now();
++        let elapsed = self
++            .keyboard_mouse
++            .last_update
++            .replace(now)
++            .map_or(0.0, |last| (now - last).as_secs_f32().min(0.1));
++        let (mut dx, mut dy) = std::mem::take(&mut self.keyboard_mouse.look_delta);
++        dx *= sensitivity;
++        dy *= sensitivity;
++        if edge_speed != 0.0 {
++            const MARGIN: i32 = 8;
++            let (cursor_x, cursor_y) = self.keyboard_mouse.cursor;
++            let (width, height) = self.window.size();
++            let edge = |pos: i32, size: u32| {
++                (pos >= size as i32 - MARGIN) as i32 as f32 - (pos < MARGIN) as i32 as f32
++            };
++            dx += edge(cursor_x, width) * edge_speed * elapsed;
++            dy += edge(cursor_y, height) * edge_speed * elapsed;
++        }
++        if dx == 0.0 && dy == 0.0 {
++            return;
++        }
++
++        let mut pos = match self.keyboard_mouse.look_pos {
++            Some(pos) if (pos.0 - x).hypot(pos.1 - y) < MAX_DISTANCE => pos,
++            old => {
++                if let Some(old) = old {
++                    self.push_touch(Event::TouchesUp, FingerId::MouseLook, old, transform);
++                }
++                self.push_touch(Event::TouchesDown, FingerId::MouseLook, (x, y), transform);
++                (x, y)
++            }
++        };
++        pos.0 += dx.clamp(-MAX_DISTANCE, MAX_DISTANCE);
++        pos.1 += dy.clamp(-MAX_DISTANCE, MAX_DISTANCE);
++        self.keyboard_mouse.look_pos = Some(pos);
++        self.push_touch(Event::TouchesMove, FingerId::MouseLook, pos, transform);
++    }
++}
++
+ pub struct Window {
+     _sdl_ctx: sdl2::Sdl,
+     video_ctx: sdl2::VideoSubsystem,
+@@ -237,6 +727,8 @@ pub struct Window {
+     controllers: Vec<sdl2::controller::GameController>,
+     dpad_state: DpadState,
+     stick_active: bool,
++    keyboard_mouse: KeyboardMouseState,
++    pub pc: PcInput,
+     _sensor_ctx: sdl2::SensorSubsystem,
+     accelerometer: Option<sdl2::sensor::Sensor>,
+     virtual_cursor_last: Option<(f32, f32, bool, bool)>,
+@@ -291,6 +783,18 @@ impl Window {
+         // here, and then the app can disable it if it wants to.
+         video_ctx.enable_screen_saver();
+ 
++        if let Some(screen_size) = options.screen_size {
++            let (width, height) = screen_size.unwrap_or_else(|| {
++                let (width, height) = video_ctx.display_bounds(0).unwrap().size();
++                let aspect = width.max(height) as f32 / width.min(height) as f32;
++                // Even, so that the centre is a whole number.
++                let width = ((768.0 * aspect / 2.0).round() as u32 * 2).max(1024);
++                log!("Using a screen size of {}x768.", width);
++                (width, 768)
++            });
++            let _ = IPAD_SIZE.set((width.min(height), width.max(height)));
++        }
++
+         let scale_hack = options.scale_hack;
+         // TODO: some apps specify their orientation in Info.plist, we could use
+         // that here.
+@@ -392,6 +896,8 @@ impl Window {
+                 active: false,
+             },
+             stick_active: false,
++            keyboard_mouse: Default::default(),
++            pc: Default::default(),
+             _sensor_ctx: sensor_ctx,
+             accelerometer,
+             virtual_cursor_last: None,
+@@ -513,6 +1019,13 @@ impl Window {
+                 break;
+             };
+ 
++            if options.pc_mode && self.handle_pc_event(&event, transform_input_coords) {
++                continue;
++            }
++            if self.handle_keyboard_mouse_event(&event, options, transform_input_coords) {
++                continue;
++            }
++
+             // Virtual accelerometer
+             match event {
+                 E::MouseButtonDown {
+@@ -846,6 +1359,11 @@ impl Window {
+             })
+         }
+ 
++        self.update_mouse_look(options, transform_input_coords);
++        if options.pc_mode {
++            self.update_pc_input(options, transform_input_coords);
++        }
++
+         if controller_updated {
+             let (new_x, new_y, pressed, pressed_changed, moved) =
+                 self.update_virtual_cursor(options);
+diff --git a/src/window/pc_helper.rs b/src/window/pc_helper.rs
+new file mode 100644
+index 0000000..7ad68c4
+--- /dev/null
++++ b/src/window/pc_helper.rs
+@@ -0,0 +1,160 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! Mouse and controller input from a script running on Windows, for
++//! `--pc-mode` under WSLg, which can't capture the mouse and has no controller
++//! support. The protocol is described in the script.
++
++use sdl2::controller::Button;
++use std::io::{BufRead, BufReader, Write};
++use std::process::{Child, ChildStdin, Command, Stdio};
++use std::sync::mpsc::{channel, Receiver, TryRecvError};
++
++/// XInput button bits.
++const BUTTONS: [(u16, Button); 14] = [
++    (0x0001, Button::DPadUp),
++    (0x0002, Button::DPadDown),
++    (0x0004, Button::DPadLeft),
++    (0x0008, Button::DPadRight),
++    (0x0010, Button::Start),
++    (0x0020, Button::Back),
++    (0x0040, Button::LeftStick),
++    (0x0080, Button::RightStick),
++    (0x0100, Button::LeftShoulder),
++    (0x0200, Button::RightShoulder),
++    (0x1000, Button::A),
++    (0x2000, Button::B),
++    (0x4000, Button::X),
++    (0x8000, Button::Y),
++];
++
++enum Message {
++    Ready,
++    Mouse(f32, f32),
++    Pad(u16, [f32; 6]),
++}
++
++fn parse(line: &str) -> Option<Message> {
++    let mut words = line.split_ascii_whitespace();
++    let kind = words.next()?;
++    let mut number = || words.next()?.parse::<i32>().ok();
++    match kind {
++        "r" => Some(Message::Ready),
++        "m" => Some(Message::Mouse(number()? as f32, number()? as f32)),
++        "p" => {
++            let buttons = number()? as u16;
++            let mut stick = || Some((number()? as f32 / 32767.0).max(-1.0));
++            // XInput has up as positive, SDL has it as negative.
++            let sticks = [stick()?, -stick()?, stick()?, -stick()?];
++            let mut trigger = || Some(number()? as f32 / 255.0);
++            let [lx, ly, rx, ry] = sticks;
++            Some(Message::Pad(
++                buttons,
++                [lx, ly, rx, ry, trigger()?, trigger()?],
++            ))
++        }
++        _ => None,
++    }
++}
++
++pub struct PcHelper {
++    process: Child,
++    commands: Option<ChildStdin>,
++    messages: Receiver<Message>,
++    pub ready: bool,
++    pub look: (f32, f32),
++    /// Left stick, right stick, triggers.
++    pub axes: [f32; 6],
++    buttons: u16,
++}
++
++impl PcHelper {
++    pub fn start(script: &str) -> Option<PcHelper> {
++        let process = Command::new("powershell.exe")
++            .args(["-NoProfile", "-NonInteractive"])
++            // Windows doesn't run scripts by default. This allows local ones,
++            // for this process only.
++            .args(["-ExecutionPolicy", "RemoteSigned", "-File", script])
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn();
++        let mut process = match process {
++            Ok(process) => process,
++            Err(e) => {
++                log!("Warning: could not start --pc-helper: {}", e);
++                return None;
++            }
++        };
++        let output = BufReader::new(process.stdout.take().unwrap());
++        let (sender, messages) = channel();
++        std::thread::spawn(move || {
++            for line in output.lines().map_while(Result::ok) {
++                if let Some(message) = parse(&line) {
++                    if sender.send(message).is_err() {
++                        break;
++                    }
++                }
++            }
++        });
++        Some(PcHelper {
++            commands: process.stdin.take(),
++            process,
++            messages,
++            ready: false,
++            look: (0.0, 0.0),
++            axes: [0.0; 6],
++            buttons: 0,
++        })
++    }
++
++    pub fn set_capture(&mut self, capture: bool) {
++        if let Some(commands) = self.commands.as_mut() {
++            let command: &[u8] = if capture { b"1\n" } else { b"0\n" };
++            // If this fails the helper is gone, which poll() will notice.
++            _ = commands.write_all(command);
++        }
++    }
++
++    /// Handle everything received since the last call. Returns the controller
++    /// buttons that were pressed ([true]) or released, or [None] if the helper
++    /// has stopped.
++    pub fn poll(&mut self) -> Option<Vec<(Button, bool)>> {
++        let mut changes = Vec::new();
++        loop {
++            match self.messages.try_recv() {
++                Ok(Message::Ready) => {
++                    log!("PC helper is ready.");
++                    self.ready = true;
++                }
++                Ok(Message::Mouse(x, y)) => {
++                    self.look.0 += x;
++                    self.look.1 += y;
++                }
++                Ok(Message::Pad(buttons, axes)) => {
++                    for (bit, button) in BUTTONS {
++                        if (buttons ^ self.buttons) & bit != 0 {
++                            changes.push((button, buttons & bit != 0));
++                        }
++                    }
++                    self.buttons = buttons;
++                    self.axes = axes;
++                }
++                Err(TryRecvError::Empty) => return Some(changes),
++                Err(TryRecvError::Disconnected) => {
++                    log!("Warning: the PC helper has stopped.");
++                    return None;
++                }
++            }
++        }
++    }
++}
++
++impl Drop for PcHelper {
++    fn drop(&mut self) {
++        // The helper exits by itself when its input is closed.
++        self.commands = None;
++        _ = self.process.try_wait();
++    }
++}
