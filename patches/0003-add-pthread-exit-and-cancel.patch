@@ -1,0 +1,44 @@
+Add pthread_exit and a minimal pthread_cancel
+
+Both are called when the game quits. pthread_cancel only logs the request.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. See LICENSE-MPL-2.0.
+
+diff --git a/src/libc/pthread/thread.rs b/src/libc/pthread/thread.rs
+index 8ef36b4..ad6e79c 100644
+--- a/src/libc/pthread/thread.rs
++++ b/src/libc/pthread/thread.rs
+@@ -272,6 +272,23 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
+     ptr
+ }
+ 
++/// This makes the thread's start routine return `value`. That only works if
++/// there are no host functions between it and this call on the stack.
++fn pthread_exit(env: &mut Environment, value: MutVoidPtr) -> MutVoidPtr {
++    assert!(env.current_thread != 0); // TODO: exiting from the main thread
++    log_dbg!("pthread_exit({:?}) on thread {}", value, env.current_thread);
++    let return_to_host = env.dyld.return_to_host_routine().addr_with_thumb_bit();
++    env.cpu.regs_mut()[crate::cpu::Cpu::LR] = return_to_host;
++    value
++}
++
++fn pthread_cancel(_env: &mut Environment, thread: pthread_t) -> i32 {
++    // Cancellation is only a request, acted on at the next cancellation point.
++    // TODO: act on it. Apps mostly seem to do this right before exiting.
++    log!("TODO: pthread_cancel({:?}), thread keeps running", thread);
++    0 // success
++}
++
+ fn pthread_join(env: &mut Environment, thread: pthread_t, retval: MutPtr<MutVoidPtr>) -> i32 {
+     let current_thread = env.current_thread;
+     let curr_pthread_t = pthread_self(env);
+@@ -422,6 +439,8 @@ pub const FUNCTIONS: FunctionExports = &[
+     export_c_func!(pthread_create(_, _, _, _)),
+     export_c_func!(pthread_equal(_, _)),
+     export_c_func!(pthread_self()),
++    export_c_func!(pthread_exit(_)),
++    export_c_func!(pthread_cancel(_)),
+     export_c_func!(pthread_join(_, _)),
+     export_c_func!(pthread_detach(_)),
+     export_c_func!(pthread_setcanceltype(_, _)),
