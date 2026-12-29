@@ -1,0 +1,5 @@
+# tools/macho_xref.py func
+capstone>=5
+# tools/game_window.py and tests/smoke.sh (inside WSL)
+pillow
+python-xlib
