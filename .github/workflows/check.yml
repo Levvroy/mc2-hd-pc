@@ -1,0 +1,15 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patches apply to touchHLE v0.3.0
+        run: bash tests/check-patches.sh
+      - name: Tools
+        run: python3 -m unittest discover tests
+      - name: Shell scripts
+        run: shellcheck -S warning *.sh patches/*.sh tests/*.sh
