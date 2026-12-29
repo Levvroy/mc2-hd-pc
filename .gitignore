@@ -1,0 +1,34 @@
+# --- The game is not part of this repository. Never commit anything below. ---
+
+# Your copy of the game and everything extracted from it
+/game/*
+!/game/README.md
+*.ipa
+*.app/
+*.obfs
+*.sobfs
+*.bdae
+*.lang
+iTunesMetadata.plist
+/extracted/
+/exports.txt
+
+# Saves, logs, test output
+touchHLE_sandbox/
+*.log
+/tests/shots/
+
+# Builds (touchHLE binaries are GPL and are not distributed here)
+*.exe
+*.dll
+/target/
+
+# Python, editors, Windows
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.vs/
+Thumbs.db
+desktop.ini
