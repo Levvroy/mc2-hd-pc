@@ -1,0 +1,68 @@
+Add a stub for GKSession
+
+Without the class, the game crashes when it checks for Bluetooth support at
+startup. It handles a nil session as "no Bluetooth" and continues.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. See LICENSE-MPL-2.0.
+
+diff --git a/src/frameworks/game_kit.rs b/src/frameworks/game_kit.rs
+index d9fc891..9d1af38 100644
+--- a/src/frameworks/game_kit.rs
++++ b/src/frameworks/game_kit.rs
+@@ -13,6 +13,7 @@
+ mod gk_leaderboard;
+ mod gk_local_player;
+ mod gk_score;
++mod gk_session;
+ 
+ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+     path: "/System/Library/Frameworks/GameKit.framework/GameKit",
+@@ -21,6 +22,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+         gk_leaderboard::CLASSES,
+         gk_local_player::CLASSES,
+         gk_score::CLASSES,
++        gk_session::CLASSES,
+     ],
+     constant_exports: &[gk_local_player::CONSTANTS],
+     function_exports: &[],
+diff --git a/src/frameworks/game_kit/gk_session.rs b/src/frameworks/game_kit/gk_session.rs
+new file mode 100644
+index 0000000..2fe4564
+--- /dev/null
++++ b/src/frameworks/game_kit/gk_session.rs
+@@ -0,0 +1,34 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! `GKSession`.
++//!
++//! Peer-to-peer (Bluetooth) sessions are not supported. Returning nil from the
++//! initializer lets apps that check the result treat Bluetooth as unavailable.
++
++use crate::frameworks::foundation::NSUInteger;
++use crate::objc::{id, nil, objc_classes, release, ClassExports};
++
++pub const CLASSES: ClassExports = objc_classes! {
++
++(env, this, _cmd);
++
++@implementation GKSession: NSObject
++
++- (id)initWithSessionID:(id)_session_id // NSString *
++            displayName:(id)_name // NSString *
++            sessionMode:(NSUInteger)mode { // GKSessionMode
++    log!(
++        "TODO: [(GKSession*){:?} initWithSessionID:displayName:sessionMode:{}] -> nil",
++        this,
++        mode
++    );
++    release(env, this);
++    nil
++}
++
++@end
++
++};
