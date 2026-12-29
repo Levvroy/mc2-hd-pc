@@ -1,0 +1,107 @@
+Give waiting threads a turn when a mutex is unlocked
+
+The game thread unlocks a mutex and locks it again right away. Threads are only
+switched when one blocks or uses up its ticks, so the main thread waited for
+that mutex forever and touches were never handled.
+
+pthread_cond_wait() unlocks without giving up its turn. Another thread could
+otherwise signal the condition before the current one starts waiting for it.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. See LICENSE-MPL-2.0.
+
+diff --git a/src/environment/mutex.rs b/src/environment/mutex.rs
+index 426d78f..ada3927 100644
+--- a/src/environment/mutex.rs
++++ b/src/environment/mutex.rs
+@@ -103,6 +103,13 @@ impl MutexState {
+             .is_some_and(|mutex| mutex.locked.is_some())
+     }
+ 
++    /// Whether some thread is blocked waiting to lock this mutex.
++    pub fn mutex_has_waiters(&self, mutex_id: MutexId) -> bool {
++        self.mutexes
++            .get(&mutex_id)
++            .is_some_and(|mutex| mutex.waiting_count > 0)
++    }
++
+     pub fn mutex_is_recursive(&self, mutex_id: MutexId) -> bool {
+         self.mutexes
+             .get(&mutex_id)
+diff --git a/src/libc/pthread/cond.rs b/src/libc/pthread/cond.rs
+index 9a775af..577d5aa 100644
+--- a/src/libc/pthread/cond.rs
++++ b/src/libc/pthread/cond.rs
+@@ -8,7 +8,7 @@
+ use super::mutex::pthread_mutex_t;
+ use crate::dyld::FunctionExports;
+ use crate::libc::errno::{EINVAL, ETIMEDOUT};
+-use crate::libc::pthread::mutex::pthread_mutex_unlock;
++use crate::libc::pthread::mutex::unlock_without_yielding;
+ use crate::mem::{ConstPtr, MutPtr, Ptr, SafeRead};
+ use crate::{export_c_func, Environment};
+ use std::collections::{HashMap, HashSet, VecDeque};
+@@ -115,7 +115,7 @@ fn pthread_cond_timedwait(
+             return e;
+         }
+     };
+-    let res = pthread_mutex_unlock(env, mutex);
++    let res = unlock_without_yielding(env, mutex);
+     assert_eq!(res, 0);
+     log_dbg!(
+         "Thread {} is blocking on condition variable {:?} with deadline {:?}",
+@@ -164,7 +164,7 @@ pub fn pthread_cond_wait(
+             return e;
+         }
+     };
+-    let res = pthread_mutex_unlock(env, mutex);
++    let res = unlock_without_yielding(env, mutex);
+     assert_eq!(res, 0);
+     log_dbg!(
+         "Thread {} is blocking on condition variable {:?}",
+diff --git a/src/libc/pthread/mutex.rs b/src/libc/pthread/mutex.rs
+index 6cedfd6..86141ac 100644
+--- a/src/libc/pthread/mutex.rs
++++ b/src/libc/pthread/mutex.rs
+@@ -9,6 +9,7 @@
+ #![allow(rustdoc::broken_intra_doc_links)] // https://github.com/rust-lang/rust/issues/83049
+ 
+ use crate::dyld::{export_c_func, FunctionExports};
++use crate::environment::ThreadBlock;
+ use crate::libc::errno::{EBUSY, EINVAL};
+ use crate::mem::{ConstPtr, MutPtr, Ptr, SafeRead};
+ use crate::{Environment, MutexId, PTHREAD_MUTEX_DEFAULT};
+@@ -177,7 +178,10 @@ pub fn pthread_mutex_trylock(env: &mut Environment, mutex: MutPtr<pthread_mutex_
+     }
+ }
+ 
+-pub fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
++/// [pthread_mutex_unlock] for `pthread_cond_wait`: no other thread may run
++/// between unlocking the mutex and starting to wait, or it could signal the
++/// condition too early.
++pub fn unlock_without_yielding(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
+     match check_or_register_mutex(env, mutex) {
+         Ok(_) => {}
+         Err(e) => {
+@@ -194,6 +198,21 @@ pub fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t
+     env.unlock_mutex(mutex_id).err().unwrap_or(0)
+ }
+ 
++pub fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
++    let res = unlock_without_yielding(env, mutex);
++    // Mutexes on iPhone OS are fair by default. Without this, a thread that
++    // unlocks and immediately re-locks a mutex can starve the waiting threads,
++    // because threads are only switched when blocking or out of ticks.
++    let mutex_id = env.mem.read(mutex).mutex_id;
++    if res == 0
++        && !env.mutex_state.mutex_is_locked(mutex_id)
++        && env.mutex_state.mutex_has_waiters(mutex_id)
++    {
++        env.yield_thread(ThreadBlock::NotBlocked);
++    }
++    res
++}
++
+ pub fn pthread_mutex_destroy(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
+     match check_or_register_mutex(env, mutex) {
+         Ok(_) => {}
