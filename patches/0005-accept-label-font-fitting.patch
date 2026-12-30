@@ -1,0 +1,21 @@
+Accept UILabel's adjustsFontSizeToFitWidth
+
+The game turns this on for a label, and touchHLE stopped at an assertion. Text
+that is too wide keeps its size for now, like with minimumFontSize.
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. See LICENSE-MPL-2.0.
+
+diff --git a/src/frameworks/uikit/ui_view/ui_label.rs b/src/frameworks/uikit/ui_view/ui_label.rs
+index 9d2d026..91594ea 100644
+--- a/src/frameworks/uikit/ui_view/ui_label.rs
++++ b/src/frameworks/uikit/ui_view/ui_label.rs
+@@ -160,7 +160,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+     false // default value
+ }
+ - (())setAdjustsFontSizeToFitWidth:(bool)adjusts {
+-    assert!(!adjusts); // TODO
++    todo_objc_setter!(this, adjusts);
+ }
+ 
+ - (())setMinimumFontSize:(CGFloat)size {
