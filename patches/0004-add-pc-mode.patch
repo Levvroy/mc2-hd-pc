@@ -649,10 +649,10 @@ index fcfec3f..f01007b 100644
  mod options;
 diff --git a/src/mc2.rs b/src/mc2.rs
 new file mode 100755
-index 0000000..ffe7088
+index 0000000..3377a63
 --- /dev/null
 +++ b/src/mc2.rs
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,570 @@
 +/*
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -727,6 +727,9 @@ index 0000000..ffe7088
 +    last_log: Option<Instant>,
 +    dumped_hud: u32,
 +    hud_root: u32,
++    /// Whether the game wasn't ready since the last layout. The HUD may be a new
++    /// one at the same address then.
++    hud_unsure: bool,
 +    /// Original and changed X position of HUD controls that were moved.
 +    hud_positions: HashMap<u32, (f32, f32)>,
 +    aim_cooldown: u32,
@@ -985,6 +988,17 @@ index 0000000..ffe7088
 +    }
 +}
 +
++/// Whether this is still the HUD that was changed by [lay_out_hud], and not a
++/// new one at the same address. Moving its parts a second time would push them
++/// off the screen.
++fn is_laid_out(mem: &Mem, positions: &HashMap<u32, (f32, f32)>, root: u32) -> bool {
++    children(mem, root).into_iter().any(|control| {
++        positions.get(&control).is_some_and(|&(original, moved)| {
++            moved != original && read_f32(mem, control + 0xd0) == moved
++        })
++    })
++}
++
 +fn children(mem: &Mem, control: u32) -> Vec<u32> {
 +    if control == 0 {
 +        return Vec::new();
@@ -1056,8 +1070,7 @@ index 0000000..ffe7088
 +        ..
 +    }) = game
 +    else {
-+        // The next HUD may be created at the same address.
-+        state.hud_root = 0;
++        state.hud_unsure = true;
 +        return;
 +    };
 +
@@ -1101,7 +1114,8 @@ index 0000000..ffe7088
 +    let mem = &mut env.mem;
 +    let root = read_u32(mem, hud + 0x5bc);
 +    if screen_width > 1024.0 && root != 0 {
-+        if state.hud_root != root {
++        let unsure = std::mem::take(&mut state.hud_unsure);
++        if state.hud_root != root || (unsure && !is_laid_out(mem, &state.hud_positions, root)) {
 +            state.hud_root = root;
 +            state.hud_positions.clear();
 +        }

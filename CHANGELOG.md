@@ -2,6 +2,10 @@
 
 Development stages, newest first. There are no releases, because touchHLE has to be built with your own copy of the game at hand.
 
+## 2026-12-30
+
+- Fixed the HUD moving too far to the right, partly off the screen, after a mission started or restarted
+
 ## 2026-12-29
 
 - **Repository:** patches split by topic, English tools and documentation, smoke test in the real game
