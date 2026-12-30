@@ -3,6 +3,8 @@ Add PC controls and a widescreen HUD for Modern Combat 2 HD
 New options, described in OPTIONS_HELP.txt:
 - --screen-size=, --patch=
 - --key-to-touch=, --wasd-to-touch=, --mouse-look= (for any app)
+- --present-thread (for any app): show frames from a second thread, because
+  swapping buffers takes most of a frame's time in a large window under WSL
 - --pc-mode, --pc-sensitivity=, --pc-edge-speed=, --pc-helper=, --pc-debug
   (for this game only)
 
@@ -12,7 +14,7 @@ This Source Code Form is subject to the terms of the Mozilla Public License,
 v. 2.0. See LICENSE-MPL-2.0.
 
 diff --git a/OPTIONS_HELP.txt b/OPTIONS_HELP.txt
-index 9297a5f..9e18e77 100644
+index 9297a5f..7e71b26 100644
 --- a/OPTIONS_HELP.txt
 +++ b/OPTIONS_HELP.txt
 @@ -33,6 +33,16 @@ View options:
@@ -79,6 +81,18 @@ index 9297a5f..9e18e77 100644
      --stabilize-virtual-cursor=...
          Apply motion smoothing and a sticky radius to the virtual cursor
          (controlled by the right analog stick).
+@@ -253,6 +303,11 @@ Other options:
+         argc/argv) rather than processed by touchHLE. This option can't be used
+         via touchHLE_options.txt or touchHLE_default_options.txt.
+ 
++    --present-thread
++        Show frames on the window from a second thread, so that a slow display
++        connection (e.g. a large window in WSL) doesn't slow down the app. If
++        the display can't keep up, frames are skipped. Only for Linux.
++
+     --print-fps
+         Logs the current framerate (FPS) to the console once per second.
+ 
 diff --git a/src/environment.rs b/src/environment.rs
 index 131c45d..73d75ee 100644
 --- a/src/environment.rs
@@ -117,10 +131,20 @@ index b00645c..3328a73 100644
  impl State {
      fn current_ctx_for_thread(&mut self, thread: crate::ThreadId) -> &mut Option<crate::objc::id> {
 diff --git a/src/frameworks/opengles/eagl.rs b/src/frameworks/opengles/eagl.rs
-index 32a0b5c..f59f58b 100644
+old mode 100644
+new mode 100755
+index 32a0b5c..fed0d84
 --- a/src/frameworks/opengles/eagl.rs
 +++ b/src/frameworks/opengles/eagl.rs
-@@ -277,6 +277,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -15,6 +15,7 @@ use crate::frameworks::foundation::NSUInteger;
+ use crate::gles::gles11_raw as gles11; // constants only
+ use crate::gles::gles11_raw::types::*;
+ use crate::gles::present::{present_frame, FpsCounter};
++use crate::gles::present_thread::{Placement, PresentThread};
+ use crate::gles::{create_gles1_ctx, gles1_on_gl2, GLESContext, GLES};
+ use crate::mem::MutPtr;
+ use crate::objc::{id, msg, nil, objc_classes, release, retain, ClassExports, HostObject};
+@@ -277,6 +278,12 @@ pub const CLASSES: ClassExports = objc_classes! {
              .count_frame(format_args!("EAGLContext {this:?}"));
      }
  
@@ -133,6 +157,85 @@ index 32a0b5c..f59f58b 100644
      let fullscreen_layer = find_fullscreen_eagl_layer(env);
  
      // Unclear from documentation if this method requires the context to be
+@@ -310,6 +317,9 @@ pub const CLASSES: ClassExports = objc_classes! {
+             drawable,
+             renderbuffer,
+         );
++        if env.options.present_thread && env.window.as_ref().unwrap().present_thread.is_none() {
++            start_present_thread(env);
++        }
+         // re-borrow
+         unsafe {
+             present_renderbuffer(env);
+@@ -542,6 +552,36 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
+     (pixel_buffer, width_u32, height_u32)
+ }
+ 
++/// Start the thread for `--present-thread`. If that isn't possible, the option
++/// is turned off.
++fn start_present_thread(env: &mut Environment) {
++    if !cfg!(target_os = "linux") {
++        log!("Warning: --present-thread only works on Linux, ignoring it.");
++        env.options.present_thread = false;
++        return;
++    }
++
++    // See initWithAPI:sharegroup: about this way of sharing.
++    let window = env.window.as_mut().unwrap();
++    {
++        let _app_ctx = super::sync_context(
++            &mut env.framework_state.opengles,
++            &mut env.objc,
++            window,
++            env.current_thread,
++        );
++    }
++    window.set_share_with_current_context(true);
++    let present_ctx = create_gles1_ctx(env);
++    let window = env.window.as_mut().unwrap();
++    window.set_share_with_current_context(false);
++    window.present_thread = PresentThread::new(window, present_ctx, env.options.print_fps);
++    if window.present_thread.is_none() {
++        log!("Warning: the OpenGL driver has no sync objects, ignoring --present-thread.");
++        env.options.present_thread = false;
++    }
++}
++
+ /// Copies the pixels in a renderbuffer bound to `GL_RENDERBUFFER_BINDING_OES`
+ /// (which should be provided by the app) to a texture and presents it with
+ /// [present_frame], trying to avoid noticeably modifying OpenGL ES state while
+@@ -552,6 +592,9 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
+     let rotation_matrix = env.window.as_mut().unwrap().rotation_matrix();
+     let virtual_cursor_visible_at = env.window.as_mut().unwrap().virtual_cursor_visible_at();
+ 
++    // Taken out of the window so that both can be used at the same time.
++    let present_thread = env.window.as_mut().unwrap().present_thread.take();
++
+     let gles_ctx = super::get_thread_context(
+         &mut env.framework_state.opengles,
+         &mut env.objc,
+@@ -586,6 +629,21 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
+         renderbuffer,
+     );
+ 
++    if let Some(present_thread) = present_thread {
++        let placement = Placement {
++            viewport,
++            rotation_matrix,
++            virtual_cursor_visible_at,
++        };
++        present_thread.submit(gles, (width, height), placement);
++        gles.DeleteFramebuffersOES(1, &src_framebuffer);
++        gles.BindTexture(gles11::TEXTURE_2D, old_texture_2d);
++        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_framebuffer);
++        std::mem::drop(gles_boxed);
++        env.window.as_mut().unwrap().present_thread = Some(present_thread);
++        return;
++    }
++
+     // Create a texture with a copy of the pixels in the framebuffer
+     let mut texture: GLuint = 0;
+     gles.GenTextures(1, &mut texture);
 diff --git a/src/frameworks/uikit/ui_view.rs b/src/frameworks/uikit/ui_view.rs
 index b4dc3af..4128192 100644
 --- a/src/frameworks/uikit/ui_view.rs
@@ -169,6 +272,369 @@ index ac98da3..e01eea3 100644
              Rc::from(buf)
          });
          let cached_file = Rc::clone(archive_cache.get(&self.index).unwrap());
+diff --git a/src/gles.rs b/src/gles.rs
+index b222877..8a39811 100644
+--- a/src/gles.rs
++++ b/src/gles.rs
+@@ -67,6 +67,7 @@ pub mod gles1_native;
+ pub mod gles1_on_gl2;
+ mod gles_generic;
+ pub mod present;
++pub mod present_thread;
+ mod util;
+ 
+ use touchHLE_gl_bindings::gl21compat as gl21compat_raw;
+diff --git a/src/gles/present_thread.rs b/src/gles/present_thread.rs
+new file mode 100755
+index 0000000..c32e635
+--- /dev/null
++++ b/src/gles/present_thread.rs
+@@ -0,0 +1,345 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! Shows frames on the window from a second thread, for `--present-thread`.
++//!
++//! Swapping the window's buffers can block for a long time. In WSL, Mesa copies
++//! every frame to system RAM and waits for the X server, which takes about 11ms
++//! for a 2880x1800 window. The app can't run during that time, because it
++//! normally happens in `presentRenderbuffer:`.
++//!
++//! Here, the app's thread only copies its frame to a texture. This thread has
++//! its own context, which shares that texture, and does the rest. If it can't
++//! keep up, frames are skipped and the app isn't slowed down.
++
++use super::gles11_raw as gles11; // constants and types only
++use super::present::{present_frame, FpsCounter};
++use super::{GLESContext, GLES};
++use crate::matrix::Matrix;
++use crate::window::Window;
++use gles11::types::*;
++use std::ffi::c_void;
++use std::sync::{mpsc, Arc, Condvar, Mutex};
++use std::thread::JoinHandle;
++use std::time::Duration;
++
++/// One texture is being shown, one is waiting, and one is being written to.
++const TEXTURE_COUNT: usize = 3;
++
++const SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
++const TIMEOUT_IGNORED: u64 = u64::MAX;
++
++/// Functions from `GL_ARB_sync`, which isn't part of OpenGL 2.1.
++#[derive(Copy, Clone)]
++struct SyncFunctions {
++    fence: unsafe extern "system" fn(GLenum, GLbitfield) -> *const c_void,
++    wait: unsafe extern "system" fn(*const c_void, GLbitfield, u64),
++    delete: unsafe extern "system" fn(*const c_void),
++}
++impl SyncFunctions {
++    fn load(window: &Window) -> Option<Self> {
++        let get = |name| Some(window.gl_get_proc_address(name)).filter(|ptr| !ptr.is_null());
++        // Safety: the types match the specification.
++        unsafe {
++            Some(SyncFunctions {
++                fence: std::mem::transmute::<*const c_void, _>(get("glFenceSync")?),
++                wait: std::mem::transmute::<*const c_void, _>(get("glWaitSync")?),
++                delete: std::mem::transmute::<*const c_void, _>(get("glDeleteSync")?),
++            })
++        }
++    }
++}
++
++/// Where and how to draw a frame, see [present_frame].
++pub struct Placement {
++    pub viewport: (u32, u32, u32, u32),
++    pub rotation_matrix: Matrix<2>,
++    pub virtual_cursor_visible_at: Option<(f32, f32, bool)>,
++}
++
++#[derive(Default)]
++struct Texture {
++    /// 0 if it hasn't been created yet.
++    name: GLuint,
++    size: (GLsizei, GLsizei),
++}
++
++struct Frame {
++    texture: Texture,
++    /// Signaled when the GPU has finished writing to the texture.
++    fence: *const c_void,
++    placement: Placement,
++}
++// Safety: sync objects are shared between the contexts, like textures.
++unsafe impl Send for Frame {}
++
++#[derive(Default)]
++struct State {
++    free: Vec<Texture>,
++    waiting: Option<Frame>,
++    busy: bool,
++    quit: bool,
++    stopped: bool,
++}
++
++#[derive(Default)]
++struct Shared {
++    state: Mutex<State>,
++    changed: Condvar,
++}
++impl Shared {
++    /// Stop the thread, and wait until it no longer uses OpenGL.
++    fn stop(&self) {
++        // The lock can only be poisoned by a panic, don't add another one.
++        let Ok(mut state) = self.state.lock() else {
++            return;
++        };
++        state.quit = true;
++        self.changed.notify_all();
++        let _ = self
++            .changed
++            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.stopped);
++    }
++}
++
++/// The thread to stop when the process exits.
++static RUNNING: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
++
++extern "C" {
++    fn atexit(callback: extern "C" fn()) -> i32;
++}
++
++/// [std::process::exit] doesn't drop anything, but it does unload the OpenGL
++/// driver, which crashes if the thread is still using it.
++extern "C" fn stop_at_exit() {
++    let running = RUNNING.lock().ok().and_then(|mut running| running.take());
++    if let Some(shared) = running {
++        shared.stop();
++    }
++}
++
++/// Reports that the thread has stopped, also if it panicked.
++struct StoppedGuard<'a>(&'a Shared);
++impl Drop for StoppedGuard<'_> {
++    fn drop(&mut self) {
++        if let Ok(mut state) = self.0.state.lock() {
++            state.stopped = true;
++        }
++        self.0.changed.notify_all();
++    }
++}
++
++/// What the thread needs from the main thread.
++struct ThreadData {
++    gles_ctx: Box<dyn GLESContext>,
++    raw_ctx: sdl2_sys::SDL_GLContext,
++    window: *mut sdl2_sys::SDL_Window,
++}
++// Safety: the context is only current on the present thread, and the window
++// outlives the thread because [PresentThread] joins it when it is dropped.
++unsafe impl Send for ThreadData {}
++
++pub struct PresentThread {
++    shared: Arc<Shared>,
++    sync: SyncFunctions,
++    thread: Option<JoinHandle<()>>,
++}
++
++impl PresentThread {
++    /// `gles_ctx` must share objects with the app's context, and must be the
++    /// current context. No context is current afterwards. Returns [None] if the
++    /// driver lacks a required feature.
++    pub fn new(
++        window: &Window,
++        gles_ctx: Box<dyn GLESContext>,
++        print_fps: bool,
++    ) -> Option<PresentThread> {
++        let sync = SyncFunctions::load(window)?;
++        let shared = Arc::new(Shared::default());
++        shared.state.lock().unwrap().free =
++            (0..TEXTURE_COUNT).map(|_| Texture::default()).collect();
++
++        let data = ThreadData {
++            gles_ctx,
++            raw_ctx: unsafe { sdl2_sys::SDL_GL_GetCurrentContext() },
++            window: window.raw_sdl_window(),
++        };
++        // A context can't be current on two threads.
++        make_current(data.window, std::ptr::null_mut());
++        let (ready_sender, ready) = mpsc::channel();
++        let thread_shared = shared.clone();
++        let thread = std::thread::Builder::new()
++            .name("present".to_string())
++            .spawn(move || run(data, &thread_shared, sync, print_fps, ready_sender))
++            .unwrap();
++        // Making the context current reloads the global OpenGL function
++        // pointers, so this thread must not use OpenGL until that is done.
++        ready.recv().expect("The present thread failed to start");
++        // Exit handlers run in reverse order, so this one runs before the ones
++        // of the driver, which is loaded by now.
++        *RUNNING.lock().unwrap() = Some(shared.clone());
++        unsafe { atexit(stop_at_exit) };
++        Some(PresentThread {
++            shared,
++            sync,
++            thread: Some(thread),
++        })
++    }
++
++    /// Copy the current framebuffer, and let the thread show it. The app's
++    /// context must be current. Changes the `GL_TEXTURE_2D` binding.
++    pub unsafe fn submit(
++        &self,
++        gles: &mut dyn GLES,
++        size: (GLsizei, GLsizei),
++        placement: Placement,
++    ) {
++        if self.thread.as_ref().unwrap().is_finished() {
++            panic!("The present thread has stopped");
++        }
++
++        // If the last frame is still waiting, replace it.
++        let (mut texture, old_fence) = {
++            let mut state = self.shared.state.lock().unwrap();
++            match state.free.pop() {
++                Some(texture) => (texture, None),
++                None => {
++                    let frame = state.waiting.take().unwrap();
++                    (frame.texture, Some(frame.fence))
++                }
++            }
++        };
++        if let Some(fence) = old_fence {
++            (self.sync.delete)(fence);
++        }
++
++        if texture.name == 0 {
++            gles.GenTextures(1, &mut texture.name);
++        }
++        gles.BindTexture(gles11::TEXTURE_2D, texture.name);
++        let (width, height) = size;
++        if texture.size == size {
++            gles.CopyTexSubImage2D(gles11::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
++        } else {
++            gles.CopyTexImage2D(gles11::TEXTURE_2D, 0, gles11::RGB as _, 0, 0, width, height, 0);
++            // There are no mip levels, so the filter must not use them.
++            gles.TexParameteri(
++                gles11::TEXTURE_2D,
++                gles11::TEXTURE_MIN_FILTER,
++                gles11::LINEAR as _,
++            );
++            texture.size = size;
++        }
++        let fence = (self.sync.fence)(SYNC_GPU_COMMANDS_COMPLETE, 0);
++        // The other context can only see the fence after a flush.
++        gles.Flush();
++
++        let mut state = self.shared.state.lock().unwrap();
++        let replaced = state.waiting.replace(Frame {
++            texture,
++            fence,
++            placement,
++        });
++        if let Some(frame) = replaced {
++            (self.sync.delete)(frame.fence);
++            state.free.push(frame.texture);
++        }
++        self.shared.changed.notify_all();
++    }
++
++    /// Wait until every frame has been shown, so that something else can draw
++    /// on the window.
++    pub fn wait_until_idle(&self) {
++        let mut state = self.shared.state.lock().unwrap();
++        while (state.busy || state.waiting.is_some())
++            && !self.thread.as_ref().unwrap().is_finished()
++        {
++            // The timeout is for when the thread panics.
++            let timeout = Duration::from_millis(100);
++            state = self.shared.changed.wait_timeout(state, timeout).unwrap().0;
++        }
++    }
++}
++
++impl Drop for PresentThread {
++    fn drop(&mut self) {
++        self.shared.stop();
++        let _ = self.thread.take().unwrap().join();
++    }
++}
++
++fn make_current(window: *mut sdl2_sys::SDL_Window, ctx: sdl2_sys::SDL_GLContext) {
++    let result = unsafe { sdl2_sys::SDL_GL_MakeCurrent(window, ctx) };
++    assert!(result == 0, "SDL_GL_MakeCurrent: {}", sdl2::get_error());
++}
++
++fn run(
++    data: ThreadData,
++    shared: &Shared,
++    sync: SyncFunctions,
++    print_fps: bool,
++    ready: mpsc::Sender<()>,
++) {
++    let _stopped = StoppedGuard(shared); // dropped last, after the context
++    let ThreadData {
++        mut gles_ctx,
++        raw_ctx,
++        window,
++    } = data;
++    let mut fps_counter = print_fps.then(FpsCounter::start);
++    // Safety: this context is only used here, and see [ThreadData] about the
++    // window.
++    unsafe {
++        let mut gles = gles_ctx.make_current_unchecked_for_window(
++            &mut |_| make_current(window, raw_ctx),
++            &mut |name| {
++                let name = std::ffi::CString::new(name).unwrap();
++                sdl2_sys::SDL_GL_GetProcAddress(name.as_ptr()) as *const _
++            },
++        );
++        ready.send(()).unwrap();
++
++        loop {
++            let frame = {
++                let mut state = shared.state.lock().unwrap();
++                loop {
++                    if state.quit {
++                        drop(state);
++                        drop(gles);
++                        make_current(window, std::ptr::null_mut());
++                        return;
++                    }
++                    if let Some(frame) = state.waiting.take() {
++                        state.busy = true;
++                        break frame;
++                    }
++                    state = shared.changed.wait(state).unwrap();
++                }
++            };
++
++            (sync.wait)(frame.fence, 0, TIMEOUT_IGNORED);
++            (sync.delete)(frame.fence);
++            gles.BindTexture(gles11::TEXTURE_2D, frame.texture.name);
++            // The virtual cursor changes these.
++            gles.Disable(gles11::BLEND);
++            gles.Color4f(1.0, 1.0, 1.0, 1.0);
++            present_frame(
++                gles.as_mut(),
++                frame.placement.viewport,
++                frame.placement.rotation_matrix,
++                frame.placement.virtual_cursor_visible_at,
++            );
++            sdl2_sys::SDL_GL_SwapWindow(window);
++            if let Some(fps_counter) = &mut fps_counter {
++                fps_counter.count_frame(format_args!("Window"));
++            }
++
++            let mut state = shared.state.lock().unwrap();
++            state.free.push(frame.texture);
++            state.busy = false;
++            shared.changed.notify_all();
++        }
++    }
++}
 diff --git a/src/lib.rs b/src/lib.rs
 index fcfec3f..f01007b 100644
 --- a/src/lib.rs
@@ -744,7 +1210,7 @@ index 0000000..ffe7088
 +    }
 +}
 diff --git a/src/options.rs b/src/options.rs
-index 7f13c7f..756229f 100644
+index 7f13c7f..818d65c 100644
 --- a/src/options.rs
 +++ b/src/options.rs
 @@ -38,6 +38,10 @@ pub struct Options {
@@ -776,7 +1242,15 @@ index 7f13c7f..756229f 100644
      pub stabilize_virtual_cursor: Option<(f32, f32)>,
      pub gles1_implementation: Option<GLESImplementation>,
      pub direct_memory_access: bool,
-@@ -71,6 +86,8 @@ impl Default for Options {
+@@ -55,6 +70,7 @@ pub struct Options {
+     pub headless: bool,
+     pub print_fps: bool,
+     pub fps_limit: Option<f64>,
++    pub present_thread: bool,
+     pub force_composition: bool,
+     pub network_access: bool,
+     pub popup_errors: bool,
+@@ -71,6 +87,8 @@ impl Default for Options {
              device_family: None,
              initial_orientation: DeviceOrientation::Portrait,
              scale_hack: NonZeroU32::new(1).unwrap(),
@@ -785,7 +1259,7 @@ index 7f13c7f..756229f 100644
              analog_stick_tilt_controls: true,
              deadzone: 0.1,
              x_tilt_range: 60.0,
-@@ -80,6 +97,14 @@ impl Default for Options {
+@@ -80,6 +98,14 @@ impl Default for Options {
              button_to_touch: HashMap::new(),
              dpad_to_touch: None,
              stick_to_touch: None,
@@ -800,7 +1274,15 @@ index 7f13c7f..756229f 100644
              stabilize_virtual_cursor: None,
              gles1_implementation: None,
              direct_memory_access: true,
-@@ -130,6 +155,26 @@ impl Options {
+@@ -87,6 +113,7 @@ impl Default for Options {
+             preferred_languages: None,
+             headless: false,
+             print_fps: false,
++            present_thread: false,
+             fps_limit: Some(60.0), // Original iPhone is 60Hz and uses v-sync,
+             force_composition: false,
+             network_access: false,
+@@ -130,6 +157,26 @@ impl Options {
              self.scale_hack = value
                  .parse()
                  .map_err(|_| "Invalid scale hack factor".to_string())?;
@@ -827,7 +1309,7 @@ index 7f13c7f..756229f 100644
          } else if arg == "--disable-analog-stick-tilt-controls" {
              self.analog_stick_tilt_controls = false;
          } else if let Some(value) = arg.strip_prefix("--deadzone=") {
-@@ -179,6 +224,50 @@ impl Options {
+@@ -179,6 +226,50 @@ impl Options {
                  .map_err(|_| "--stick-to-touch= requires four values".to_string())?;
  
              self.stick_to_touch = Some((nums[0], nums[1], nums[2], nums[3]));
@@ -878,11 +1360,28 @@ index 7f13c7f..756229f 100644
          } else if let Some(values) = arg.strip_prefix("--dpad-to-touch=") {
              let nums: [f32; 4] = values
                  .split(',')
+@@ -227,6 +318,8 @@ impl Options {
+             self.headless = true;
+             // Can't show the dialog box when headless!
+             self.popup_errors = false;
++        } else if arg == "--present-thread" {
++            self.present_thread = true;
+         } else if arg == "--print-fps" {
+             self.print_fps = true;
+         } else if let Some(value) = arg.strip_prefix("--fps-limit=") {
 diff --git a/src/window.rs b/src/window.rs
-index d4eae99..4bafc86 100644
+index d4eae99..86e2be0 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -29,6 +29,11 @@ use std::num::NonZeroU32;
+@@ -13,6 +13,7 @@
+ //! will be needed for the runtime of the app.
+ 
+ use crate::gles::present::present_frame;
++use crate::gles::present_thread::PresentThread;
+ use crate::gles::{create_gles1_ctx_no_parent_stack, GLESContext, GLES};
+ use crate::image::Image;
+ use crate::matrix::Matrix;
+@@ -29,6 +30,11 @@ use std::num::NonZeroU32;
  use std::ptr::null_mut;
  use std::time::{Duration, Instant};
  
@@ -894,7 +1393,7 @@ index d4eae99..4bafc86 100644
  #[allow(non_camel_case_types)]
  #[derive(Copy, Clone, Eq, PartialEq, Debug)]
  pub enum DeviceFamily {
-@@ -44,7 +49,7 @@ impl DeviceFamily {
+@@ -44,7 +50,7 @@ impl DeviceFamily {
      pub fn portrait_size(&self) -> (u32, u32) {
          match self {
              DeviceFamily::iPhone => (320, 480),
@@ -903,7 +1402,7 @@ index d4eae99..4bafc86 100644
          }
      }
  }
-@@ -129,6 +134,9 @@ pub enum FingerId {
+@@ -129,6 +135,9 @@ pub enum FingerId {
      ButtonToTouch(crate::options::Button),
      StickToTouch,
      DpadToTouch,
@@ -913,7 +1412,7 @@ index d4eae99..4bafc86 100644
  }
  pub type Coords = (f32, f32);
  
-@@ -210,6 +218,488 @@ fn surface_from_image(image: &Image) -> Surface<'_> {
+@@ -210,7 +219,491 @@ fn surface_from_image(image: &Image) -> Surface<'_> {
      surface
  }
  
@@ -1400,9 +1899,12 @@ index d4eae99..4bafc86 100644
 +}
 +
  pub struct Window {
++    /// Must be first, because it uses the window until it is dropped.
++    pub present_thread: Option<PresentThread>,
      _sdl_ctx: sdl2::Sdl,
      video_ctx: sdl2::VideoSubsystem,
-@@ -237,6 +727,8 @@ pub struct Window {
+     window: sdl2::video::Window,
+@@ -237,6 +730,8 @@ pub struct Window {
      controllers: Vec<sdl2::controller::GameController>,
      dpad_state: DpadState,
      stick_active: bool,
@@ -1411,7 +1913,7 @@ index d4eae99..4bafc86 100644
      _sensor_ctx: sdl2::SensorSubsystem,
      accelerometer: Option<sdl2::sensor::Sensor>,
      virtual_cursor_last: Option<(f32, f32, bool, bool)>,
-@@ -291,6 +783,18 @@ impl Window {
+@@ -291,6 +786,18 @@ impl Window {
          // here, and then the app can disable it if it wants to.
          video_ctx.enable_screen_saver();
  
@@ -1430,7 +1932,15 @@ index d4eae99..4bafc86 100644
          let scale_hack = options.scale_hack;
          // TODO: some apps specify their orientation in Info.plist, we could use
          // that here.
-@@ -392,6 +896,8 @@ impl Window {
+@@ -364,6 +871,7 @@ impl Window {
+         let max_height = window.size().1;
+ 
+         let mut window = Window {
++            present_thread: None,
+             _sdl_ctx: sdl_ctx,
+             video_ctx,
+             window,
+@@ -392,6 +900,8 @@ impl Window {
                  active: false,
              },
              stick_active: false,
@@ -1439,7 +1949,7 @@ index d4eae99..4bafc86 100644
              _sensor_ctx: sensor_ctx,
              accelerometer,
              virtual_cursor_last: None,
-@@ -513,6 +1019,13 @@ impl Window {
+@@ -513,6 +1023,13 @@ impl Window {
                  break;
              };
  
@@ -1453,7 +1963,7 @@ index d4eae99..4bafc86 100644
              // Virtual accelerometer
              match event {
                  E::MouseButtonDown {
-@@ -846,6 +1359,11 @@ impl Window {
+@@ -846,6 +1363,11 @@ impl Window {
              })
          }
  
@@ -1465,6 +1975,39 @@ index d4eae99..4bafc86 100644
          if controller_updated {
              let (new_x, new_y, pressed, pressed_changed, moved) =
                  self.update_virtual_cursor(options);
+@@ -1183,6 +1705,7 @@ impl Window {
+     /// current.
+     #[must_use]
+     pub fn make_internal_gl_ctx_current<'win>(&'win mut self) -> Box<dyn GLES + 'win> {
++        self.wait_for_present_thread();
+         // The invariant is held up here - since the instance we return is
+         // bound to the lifetime of window, it can't outlive the internal GL
+         // context and can't outlive the window.
+@@ -1200,6 +1723,7 @@ impl Window {
+ 
+     fn display_splash(&mut self) {
+         assert!(self.splash_image.is_some());
++        self.wait_for_present_thread();
+ 
+         // OpenGL ES expects bottom-to-top row order for image data, but our
+         // image data will be top-to-bottom. A reflection transform compensates.
+@@ -1263,6 +1787,16 @@ impl Window {
+         // onto image so we can rotate later if necessary
+     }
+ 
++    pub fn raw_sdl_window(&self) -> *mut sdl2_sys::SDL_Window {
++        self.window.raw()
++    }
++
++    pub fn wait_for_present_thread(&self) {
++        if let Some(present_thread) = &self.present_thread {
++            present_thread.wait_until_idle();
++        }
++    }
++
+     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
+     /// presented.
+     pub fn swap_window(&self) {
 diff --git a/src/window/pc_helper.rs b/src/window/pc_helper.rs
 new file mode 100644
 index 0000000..7ad68c4
