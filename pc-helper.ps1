@@ -41,6 +41,9 @@ public class PcHelper : NativeWindow
 
     static volatile bool wanted, active, stop;
     static int dx, dy;
+    // Not a local variable: the garbage collector would close the window after a
+    // while, and then no mouse movement arrives anymore.
+    static PcHelper window;
 
     protected override void WndProc(ref Message m)
     {
@@ -149,7 +152,7 @@ public class PcHelper : NativeWindow
     public static void Run()
     {
         timeBeginPeriod(1);
-        var window = new PcHelper();
+        window = new PcHelper();
         window.CreateHandle(new CreateParams { Parent = new IntPtr(-3) }); // message-only
         var mouse = new Device { Page = 1, Usage = 2, Flags = 0x100, Target = window.Handle }; // RIDEV_INPUTSINK
         if (!RegisterRawInputDevices(new[] { mouse }, 1, (uint)Marshal.SizeOf(typeof(Device))))
