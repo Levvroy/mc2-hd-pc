@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exit with 0 if the PulseAudio server in $PULSE_SERVER answers within 2 seconds.
 
-After Windows sleeps, WSLg's server can still accept connections but never
-answer, which makes programs wait for half a minute. This sends the first
+WSLg's server sometimes hangs: it still accepts connections but never
+answers, which makes programs wait for half a minute. This sends the first
 message of PulseAudio's native protocol (AUTH). Any answer will do.
 """
 import os
