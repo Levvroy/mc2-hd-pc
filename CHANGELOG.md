@@ -5,7 +5,11 @@ Development stages, newest first. There are no releases, because touchHLE has to
 ## 2026-12-29
 
 - **Repository:** patches split by topic, English tools and documentation, smoke test in the real game
-- Starts without sound if WSLg's sound server doesn't answer, instead of not starting
+- Frames are shown from a second thread, and an NVIDIA GPU is used if there is one, so the game no longer slows down when the computer is busy
+- Fixed the mouse no longer turning the camera after some minutes of play
+- Full screen went from 8 to about 90 FPS on the display: WSLg's compositor is restarted when it is in its slow copy mode, the display is set to 1200 lines while the game runs, and the frame limit follows WSLg's refresh rate
+- Restarts WSLg's sound server if it doesn't answer, and asks before starting without sound
+- Fixed a crash when the game asks a label to shrink its text to fit
 - The damage effect covers the whole width of the screen
 - **Review:** fixed a possible missed wake-up in `pthread_cond_wait`, a skip touch that could get stuck, keys held during a cutscene being ignored, and a camera that kept turning after Alt+Tab without the helper
 - The helper script also starts on computers with the default PowerShell execution policy

@@ -64,8 +64,63 @@ The method was the same each time: run the game, take the last message or the wr
 
 ## No sound, and no game
 
-**Symptom.** After the laptop had slept, touchHLE stopped with "Could not open OpenAL device".
+**Symptom.** One day, after the laptop had slept, touchHLE stopped with "Could not open OpenAL device".
 
 **Evidence.** The socket of WSLg's PulseAudio server accepted connections. With only the `pulse` and `null` drivers allowed, the game did start, but waited for about half a minute first. So the server was hanging, not gone.
 
-**Change.** `tools/pulse_alive.py` sends the first message of PulseAudio's protocol and waits two seconds for any answer. If there is none, `run.sh` selects OpenAL's `null` driver and tells the player how to restart the server.
+**First change.** `tools/pulse_alive.py` sends the first message of PulseAudio's protocol and waits two seconds for any answer. If there was none, `run.sh` selected OpenAL's `null` driver, so the game ran without sound.
+
+**What I got wrong.** Later the game was silent although the laptop hadn't slept since WSL started, so sleep isn't the only cause. The check passed in 9 of 9 fresh starts of WSL, so it isn't simply too early either. What makes the server hang is still unknown. Similar hangs are reported in microsoft/wslg issues 1508 and 1546.
+
+**Second change.** `run.sh` checks up to three times. Then it kills the server in WSLg's system distribution, and WSLg starts a new one. If that doesn't help, it asks before starting without sound. This was tested by freezing the server with `SIGSTOP`, not with a real hang. According to issue 1508, some hangs need `wsl --shutdown`.
+
+## Frame drops at 60 FPS
+
+**Symptom.** The frame rate drops during play, although the log said about 60 FPS on average.
+
+**Evidence.** I measured the parts of each frame in the first mission, full screen at 2880x1800. The game itself needed 3 ms. Swapping the buffers took 11 ms, and a backtrace showed it waiting in `XSync`. In a 1366x768 window it took 4 ms. So the cost is in copying the window's pixels, and only 0.7 ms of each frame was left. With six busy processes in the background, the swap took 23 ms and 43% of the frames were late.
+
+**Change.** A second thread shows the frames, see [ARCHITECTURE.md](ARCHITECTURE.md#showing-frames).
+
+| Full screen, six busy processes | Game | Window |
+|---|---|---|
+| before | about 34 FPS | the same |
+| second thread, Intel Arc 140T | 60 FPS | 49 to 51 FPS |
+| second thread, NVIDIA RTX 5050 | 60 FPS | 59 to 60 FPS |
+
+**What I got wrong.** The first version sometimes crashed when quitting. `std::process::exit` unloads the OpenGL driver while the second thread may still be drawing. An exit handler now stops the thread first. Before that, 1 of 4 quits under load crashed, and afterwards 0 of 12.
+
+**Still open.** In one of the test runs, before this change, about 10% of the frames took 30 ms longer in the game's part of the frame. It didn't happen again, so the cause is unknown.
+
+## 8 FPS on the display, 60 in the log
+
+**Symptom.** After the change above, the log showed a stable 60 FPS for the game and for its window.
+
+**Evidence.** The log only counts frames up to the X server. I counted the frames that reach the display with Windows' desktop duplication API, while the camera was turning. Full screen, it was 8 per second. The title of the window said `[WARN:COPY MODE]`, and Weston's log said `rdp_allocate_shared_memory: Failed to open` and `use_gfxredir = 0`.
+
+**Cause.** After the distribution restarts, the first file created in WSLg's shared memory always fails, because of [a bug in WSL](https://github.com/microsoft/openvmm/issues/4274). That first file is Weston's test, so it sends all pixels through RDP instead. This happened again whenever WSL had been idle for a while.
+
+**Change.** `run.sh` restarts Weston in that case, unless other Linux windows are open. The second attempt works. Two more limits showed up after that: WSLg's own limit of 60 FPS, and the size of the display.
+
+| Full screen, RTX 5050, 120 Hz display | Frames per second on the display |
+|---|---|
+| copy mode, 2880x1800 | 8 |
+| shared memory | 51 to 56 |
+| WSLg at 120 Hz, game at 60 | 47 to 59 |
+| WSLg at 120 Hz, game at 120 | 65 |
+| the same, display at 1920x1200 | 91 |
+| the same, six busy processes | 66 to 79, with pauses of up to 0.2 s |
+
+**What didn't work.** WSLg can let Windows enlarge a smaller window. That kept the display's resolution, but `msrdc.exe` enlarges on the CPU and only reached 36 FPS, for 1440x900 as well as for 1920x1200.
+
+**Is the game's speed right at 120 FPS?** After about 30 seconds of the same scripted input, the player's position, the animations and the tutorial were at the same point as at 60. Fights were not compared.
+
+## The mouse stops turning the camera
+
+**Symptom.** After about 13 minutes of play, the camera didn't react to the mouse anymore. The mouse still worked in menus.
+
+**Evidence.** The log showed no crash, and the helper script was still running. Dying, restarting from the checkpoint, pausing, and another window taking the focus didn't cause it. Menus don't use the helper, so that was the part left.
+
+**Cause.** `pc-helper.ps1` receives mouse movement in an invisible window. The object for it was only in a local variable, so .NET's garbage collector could remove it, which closes the window. The rest of the script went on and kept the cursor locked.
+
+**Check.** In a test version that forces a garbage collection, 0 of 40 movements arrived afterwards. With the object in a static field, all 40 did.

@@ -31,12 +31,25 @@ Other versions have not been tried. PC mode turns itself off if the code it chec
 | Option | Effect |
 |---|---|
 | `--windowed`, `--windowed=1228x768` | a window instead of the full screen; the height has to be 768, because the HUD is only laid out for other widths |
+| `--native` | keep the display's resolution in full screen; above 1200 lines the picture is sharper but less smooth, and the frame rate is limited to 60 |
 | `--no-helper` | don't start `pc-helper.ps1`; turn at the edges of the window |
+| `--gpu=intel` | use the GPU with this in its name; the default is NVIDIA if there is one |
 | `--pc-sensitivity=1.5` | mouse sensitivity |
 | `--print-fps` | write the frame rate to `run.log` |
 | anything else | passed to touchHLE, see `OPTIONS_HELP.txt` in `~/touchHLE-src` |
 
-The first two have to come before the others. `MC2_SRC` changes the source folder. `MC2_DISTRO` selects a WSL distribution for `play.cmd`.
+The first three have to come before the others. `MC2_SRC` changes the source folder. `MC2_DISTRO` selects a WSL distribution for `play.cmd`.
+
+## More than 60 FPS
+
+WSLg passes at most 60 frames per second to Windows by default. For a faster display, create the file `.wslgconfig` in your Windows user folder (`%USERPROFILE%`), with your display's refresh rate:
+
+```ini
+[system-distro-env]
+WESTON_RDP_MONITOR_REFRESH_RATE=120
+```
+
+Then run `wsl --shutdown`, which stops everything that runs in WSL. `run.sh` reads the rate that is in use and limits the game to it, up to 120. [WSLg's wiki](https://github.com/microsoft/wslg/wiki/Controlling-WSLg-frame-rate) names another folder, but WSLg 1.0.71 ignored the file there.
 
 ## Problems
 
@@ -44,6 +57,7 @@ The first two have to come before the others. `MC2_SRC` changes the source folde
 |---|---|
 | "WSLg's sound server doesn't answer" | This can happen after sleep. Close everything that uses WSL and run `wsl --shutdown`. |
 | Very slow | See the first line of `run.log`. `llvmpipe` means that the CPU does the rendering. Update the graphics driver and run `wsl --update`. |
+| Frame drops | Close programs that keep the CPU busy, or try `--windowed`. Fewer pixels have to be copied then. |
 | The mouse isn't captured | `run.log` should contain "PC helper is ready". If not, see step 1. |
 | No window | Run `wsl --update`, then `wsl --shutdown`. |
 

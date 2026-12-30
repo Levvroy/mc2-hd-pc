@@ -12,14 +12,14 @@ GitHub Actions runs the first two. The third needs the game, so it can only run 
 
 ## Environment
 
-Windows 11, WSL2 with Ubuntu 24.04, Intel Arc 140T (Mesa `d3d12`), 2880x1800. All results are from 2026-12-29.
+Windows 11, WSL2 with Ubuntu 24.04, Intel Arc 140T and NVIDIA RTX 5050 Laptop (Mesa `d3d12`), 2880x1800. All results are from 2026-12-29.
 
 ## Works
 
 | Area | Result |
 |---|---|
 | Automated smoke test | 9 of 9 checks |
-| Frame rate | about 60 FPS in a 1366x768 window, and full screen on a 2880x1800 display (rendered at 2456x1536 and scaled up) |
+| Frame rate | 120 FPS in the game; about 90 on the display in full screen at 1920x1200, and 107 in a 1366x768 window, measured on Windows (RTX 5050, WSLg at 120 Hz). Only measured in the first room of mission 1 |
 | Start to gameplay | title, menus, briefing, cutscenes, and gameplay of mission 1 |
 | Mission 1 | tutorial, first weapon, shooting the explosive barrels, wall opens, first enemies appear |
 | Health | enemy fire does damage, health comes back, dying shows the "Mission Failed" screen, and restarting works |

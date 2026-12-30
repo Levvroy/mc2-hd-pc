@@ -15,7 +15,7 @@ You need your own copy of the game. There are no game files in this repository a
 
 ## Status
 
-The game runs at about 60 FPS on an Intel Arc 140T, full screen on a 2880x1800 display (rendered at 2456x1536). The first mission has been played up to the first fight. **No mission has been finished yet**, and some controls have never been seen working. [docs/TESTING.md](docs/TESTING.md) lists what was checked and what was not.
+On an NVIDIA RTX 5050 Laptop, the game runs at 120 FPS in full screen, and about 90 of those reach the display (1920x1200, 120 Hz, with the setting from [docs/BUILDING.md](docs/BUILDING.md#more-than-60-fps)). The first mission has been played up to the first fight. **No mission has been finished yet**, and some controls have never been seen working. [docs/TESTING.md](docs/TESTING.md) lists what was checked and what was not.
 
 ## Features
 
@@ -76,7 +76,7 @@ More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 **Half a damage effect.** On a wide screen, the blood effect only covered the middle. My first fix scaled each piece of the picture around its own centre and left gaps. The game also has a separate HUD scale that is applied from the left edge, and its sprites turned out to be drawn for a 480 pixel wide screen.
 
-**No sound, and no game.** After the laptop slept, the game stopped starting. WSLg's sound server still accepted connections but never answered. The launcher now checks this in two seconds and starts without sound.
+**No sound, and no game.** One day the game stopped starting. WSLg's sound server still accepted connections but never answered. My first fix started the game without sound in that case, and I blamed sleep. Then it happened on a freshly started WSL, and the game was silent because of my own fix. The launcher now restarts the sound server, and asks before it starts the game without sound.
 
 These and other cases are described in [docs/DEBUGGING.md](docs/DEBUGGING.md).
 
@@ -95,6 +95,7 @@ build.sh       gets touchHLE, applies the patches, compiles
 play.cmd       starts the game from Windows
 run.sh         starts the game from WSL
 pc-helper.ps1  mouse capture and controllers, on the Windows side
+display-mode.ps1  lower display resolution while the game runs
 tools/         binary analysis, data file reader, game automation
 tests/         patch check, unit tests, smoke test in the real game
 docs/          architecture, build steps, controls, case studies, test results
@@ -103,8 +104,6 @@ docs/          architecture, build steps, controls, case studies, test results
 ## Credits
 
 *Modern Combat 2: Black Pegasus* was made by Gameloft. touchHLE was made by hikari_no_yume and its contributors. Neither is involved in this project.
-
-I set the goals, chose the approach, and made the design decisions. Most of the code and the binary analysis was done with an AI assistant (Claude). touchHLE does not accept AI-generated code, so please **don't send anything from here to touchHLE**, and don't report problems with these patches there.
 
 ## License
 

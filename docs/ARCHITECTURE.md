@@ -18,9 +18,9 @@ The game is a good fit. It's a 2010 iPad app (iOS 3.2, ARMv6, 32-bit) loaded at 
 | `0001-add-gksession-stub` | `GKSession` returns nil, which the game takes as "no Bluetooth" |
 | `0002-fair-mutex-unlock` | threads waiting for a mutex get a turn when it's unlocked |
 | `0003-add-pthread-exit-and-cancel` | functions the game calls when it quits |
-| `0004-add-pc-mode` | everything about controls, HUD, and screen size |
+| `0004-add-pc-mode` | everything about controls, HUD, screen size, and showing frames |
 
-The first three are general fixes. No two patches change the same file, so `patches/apply.sh` can handle them as one, and can take out an older version before applying a new one.
+All except `0004` are general fixes. No two patches change the same file, so `patches/apply.sh` can handle them as one, and can take out an older version before applying a new one.
 
 ## PC mode
 
@@ -37,6 +37,16 @@ The code is in `src/mc2.rs`, which `0004` adds. `patch()` runs once after the ga
 **HUD.** It's a tree of controls with positions for a 1024 pixel wide screen. Each control is moved so that it keeps its distance to the nearest edge or to the centre. Controls whose position the game changes itself, like names above characters, are left alone. Full-screen effects are stretched with the sprite's own HUD scale.
 
 **Texts.** The file with the English texts is changed in memory when the game opens it. It has a table with the position of every text, so nothing may move. A new text can't be longer than the old one, and the rest is filled with zeroes. The checksum of the file is checked first.
+
+## Showing frames
+
+WSLg has no direct path from the GPU to the screen. Mesa copies each frame to system RAM and waits until the X server has it. For a 2880x1800 window this took about 11 ms of the 16.7 ms that a frame has at 60 FPS, and much longer when the CPU was busy. The game was stopped during that time.
+
+With `--present-thread`, the game's thread copies its frame to a texture and continues. A second thread (`src/gles/present_thread.rs`) with its own OpenGL context draws that texture on the window. There are three textures. If the window can't keep up, the waiting frame is replaced by the newer one, so frames are skipped but the game keeps its speed.
+
+`run.sh` turns this on. It also selects an NVIDIA GPU if WSL has one, which made the copy faster on the test laptop. `--gpu=intel` selects another one.
+
+The frame then goes from the X server to Weston, and through shared memory to `msrdc.exe`, which draws it on Windows. Before the game starts, `run.sh` restarts Weston if that shared memory isn't used, and `display-mode.ps1` lowers the display's resolution, see [DEBUGGING.md](DEBUGGING.md#8-fps-on-the-display-60-in-the-log).
 
 ## Mouse and controller under WSLg
 
