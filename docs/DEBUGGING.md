@@ -124,3 +124,15 @@ The method was the same each time: run the game, take the last message or the wr
 **Cause.** `pc-helper.ps1` receives mouse movement in an invisible window. The object for it was only in a local variable, so .NET's garbage collector could remove it, which closes the window. The rest of the script went on and kept the cursor locked.
 
 **Check.** In a test version that forces a garbage collection, 0 of 40 movements arrived afterwards. With the object in a static field, all 40 did.
+
+## A HUD that moves twice
+
+**Symptom.** In the third mission, the crosshair is to the right of the centre, and the weapon display is off the screen.
+
+**Wrong idea.** The game's post effects draw to a texture that is 1024 pixels wide, so I expected a cut-off 3D picture. A screenshot showed that the 3D picture was complete.
+
+**Evidence.** At 1228x768, `--pc-debug` showed a control at 512 before the layout and at 716 later. One move is 102 pixels, so it was moved twice.
+
+**Cause.** PC mode forgot the original positions whenever the game wasn't ready for a moment, because the next HUD could be at the same address. But it was often still the same HUD, so its changed positions were taken for original ones.
+
+**Change.** The positions are only forgotten if no control is where PC mode put it. The crosshair stayed at 614 after continuing, restarting the mission, restarting from the checkpoint, and going through the main menu.
